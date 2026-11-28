@@ -63,6 +63,25 @@ final class Store extends SQLiteOpenHelper {
     synchronized String checkpoint(String id) {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM checkpoints WHERE job_id=?",new String[]{id})){return c.moveToFirst()?c.getString(0):"null";}
     }
+    private String savedExecutionBudget;
+    private int savedParallelJobs = -1;
+
+    synchronized void executionBudget(String budget, int jobs) {
+        boolean budgetChanged = !budget.equals(savedExecutionBudget);
+        boolean jobsChanged = jobs != savedParallelJobs;
+        if (!budgetChanged && !jobsChanged) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (budgetChanged) setState("execution_budget", budget);
+            if (jobsChanged) setState("parallel_jobs", Integer.toString(jobs));
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+        savedExecutionBudget = budget;
+        savedParallelJobs = jobs;
+    }
     synchronized void setState(String name,String value) {
         ContentValues v=new ContentValues();v.put("name",name);v.put("value",value);
         if(getWritableDatabase().insertWithOnConflict("state",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1) throw new IllegalStateException("state_write_failed");

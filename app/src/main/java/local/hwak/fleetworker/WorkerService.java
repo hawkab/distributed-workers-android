@@ -57,7 +57,7 @@ public final class WorkerService extends Service {
     private synchronized void startSlot(int id){if(slots.containsKey(id))return;Slot slot=new Slot(id);slots.put(id,slot);threads.execute(slot::workLoop);threads.execute(slot::heartbeatLoop);}
     private boolean anyWork(){for(Slot s:slots.values())if(s.claiming||s.active.get()!=null||s.store.hasWork())return true;return false;}
     private JSONObject advertised()throws Exception{JSONObject p=new JSONObject(execution.toString());if(updating)p.put("max_concurrent_jobs",0);return p;}
-    private void monitor(){android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);while(!closed.get()){try{int n=0;for(Slot s:slots.values())if(s.active.get()!=null)n++;execution=admission.sample(this,n);target=execution.getInt("max_concurrent_jobs");store.setState("execution_budget",execution.toString());store.setState("parallel_jobs",Integer.toString(n));if(target>1)startSlot(1);pause(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();return;}catch(Exception e){target=1;pauseQuiet(2000);}}}
+    private void monitor(){android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);while(!closed.get()){try{int n=0;for(Slot s:slots.values())if(s.active.get()!=null)n++;execution=admission.sample(this,n);target=execution.getInt("max_concurrent_jobs");store.executionBudget(execution.toString(),n);if(target>1)startSlot(1);pause(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();return;}catch(Exception e){target=1;pauseQuiet(2000);}}}
     static String executionFailureCode(Exception error) {
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
@@ -168,9 +168,12 @@ public final class WorkerService extends Service {
         while(!closed.get()) {
             try {
                 Configuration config=connectedConfiguration();if(config==null){pause(1000);continue;}Api api=api(config);long now=System.currentTimeMillis();
-                if(now>=nextWorker) {
+                if(slotId==0 && now>=nextWorker) {
                     JSONObject body=new JSONObject().put("worker_id",config.workerId).put("version_code",BuildConfig.VERSION_CODE).put("version_name",BuildConfig.VERSION_NAME).put("capabilities",capabilities()).put("abis",new JSONArray(Build.SUPPORTED_ABIS)).put("state",store.getState("worker_state","starting"));
-                    Job current=active.get();if(current!=null)body.put("active_job_id",current.payload.optString("id"));
+                    for(Slot slot:slots.values()){
+                        Job current=slot.active.get();
+                        if(current!=null){body.put("active_job_id",current.payload.optString("id"));body.put("state","executing");break;}
+                    }
                     JSONObject policy=api.post("/v1/workers/heartbeat",body);
                     if(policy!=null && policy.has("update_poll_seconds") && policy.getLong("update_poll_seconds")>0)store.setState("update_poll_seconds",Long.toString(policy.getLong("update_poll_seconds")));
                     store.setState("last_heartbeat_at",Long.toString(now));nextWorker=now+15000;
