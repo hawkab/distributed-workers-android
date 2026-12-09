@@ -36,9 +36,18 @@ public final class WorkerService extends Service {
     private long modeRevision;
     private volatile long profileRevision;
     private volatile long lastConfirmedTraffic;
+    private Boolean lastPlugged;
     private final BroadcastReceiver powerEvents = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
             String action = i.getAction();
+            if (Intent.ACTION_BATTERY_CHANGED.equals(action)) {
+                boolean plugged = i.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED,0) != 0
+                        || !i.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT,true);
+                if (lastPlugged != null && lastPlugged == plugged) return;
+                lastPlugged = plugged;
+                modeChanged(!plugged);
+                return;
+            }
             modeChanged(Intent.ACTION_POWER_DISCONNECTED.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)
                     || getSystemService(PowerManager.class).isPowerSaveMode());
         }
@@ -60,7 +69,7 @@ public final class WorkerService extends Service {
     }
     static void start(Context c,boolean update) {
         if(update)Store.get(c).setState("update_requested","true");
-        WorkerService existing=running;if(existing!=null){existing.signal();return;}
+        WorkerService existing=running;if(existing!=null){existing.signal();existing.modeChanged(false);return;}
         try {c.startForegroundService(new Intent(c,WorkerService.class));}
         catch(RuntimeException e){Store.get(c).setState("worker_state","start_required");Store.get(c).setState("last_error","foreground_start_restricted");}
     }
@@ -73,6 +82,7 @@ public final class WorkerService extends Service {
         running = this;
         IntentFilter filter = new IntentFilter(Intent.ACTION_POWER_CONNECTED);
         filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        filter.addAction(Intent.ACTION_BATTERY_CHANGED);
         filter.addAction(Intent.ACTION_SCREEN_ON);
         filter.addAction(Intent.ACTION_SCREEN_OFF);
         filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
@@ -160,6 +170,14 @@ public final class WorkerService extends Service {
         if (!battery || profileDue || lastTraffic <= 0 || lastTraffic > now) return now;
         return Math.max(now, Math.min(lastTraffic + IDLE_PRESENCE_MS, policyDue));
     }
+    static long quietBatteryDelay(int emptyPolls, int acceptedSeconds, long elapsedMs) {
+        // With a short-poll gateway, coalesce radio activity only after two full
+        // unanswered waits. An active queue never enters standby between jobs.
+        if (emptyPolls < 2 || acceptedSeconds <= 0 || acceptedSeconds >= 50) return 0;
+        long wait = acceptedSeconds * 1000L;
+        if (elapsedMs + 1000L < wait) return 0;
+        return Math.min(wait, Math.max(0,IDLE_PRESENCE_MS-elapsedMs));
+    }
     static String executionFailureCode(Exception error) {
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
@@ -177,6 +195,8 @@ public final class WorkerService extends Service {
     private void workLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         long backoff=1000;
+        int emptyBatteryPolls=0;
+        long emptyRevision=-1;
         while(!closed.get()) {
             try {
                 synchronized (wake) {
@@ -204,9 +224,35 @@ public final class WorkerService extends Service {
                     if(UpdatePolicy.blocksClaims(store.getState("update_state",""))){store.setState("worker_state","updating");pause(1000);continue;}
                 }
                 store.setState("worker_state","idle");
+                long revision;
+                synchronized(modeEvents) { revision=modeRevision; }
+                if (revision!=emptyRevision) { emptyBatteryPolls=0; emptyRevision=revision; }
+                long claimStarted=SystemClock.elapsedRealtime();
+                boolean batteryClaim=onBattery() && slotId==0;
+                if (batteryClaim) api.requestedWaitSeconds=50;
                 JSONObject response;claiming=true;try{if(slotId>=target||(updating&&slotId!=0))continue;response=api.post("/v1/jobs/claim",new JSONObject().put("worker_id",config.workerId).put("capabilities",capabilities()).put("slot_id",slotId));}finally{claiming=false;}
+                synchronized (modeEvents) {
+                    // A long poll has the profile it started with. Re-advertise after
+                    // its last server-side write if the device changed power meanwhile.
+                    if (revision != modeRevision) {
+                        profileRevision++;
+                        slots.get(0).notifyHeartbeat();
+                    }
+                }
                 lastConfirmedTraffic=SystemClock.elapsedRealtime();backoff=1000;
-                if(response==null){if(!api.claimWaitApplied)pause(5000);continue;}
+                if(response==null) {
+                    if(api.appliedWaitSeconds==0) { emptyBatteryPolls=0; pause(5000); }
+                    else if(batteryClaim && onBattery() && !getSystemService(PowerManager.class).isInteractive()) {
+                        long elapsed=SystemClock.elapsedRealtime()-claimStarted;
+                        emptyBatteryPolls=elapsed+1000L >= api.appliedWaitSeconds*1000L ? Math.min(2,emptyBatteryPolls+1) : 0;
+                        long delay=quietBatteryDelay(emptyBatteryPolls,api.appliedWaitSeconds,elapsed);
+                        synchronized(modeEvents) {
+                            if(delay>0 && revision==modeRevision && !closed.get()) modeEvents.wait(delay);
+                        }
+                    } else emptyBatteryPolls=0;
+                    continue;
+                }
+                emptyBatteryPolls=0;
                 JSONObject job=response.getJSONObject("job");job.getString("id");job.getString("attempt_id");job.get("fencing_token");
                 store.claimed(job);backoff=1000;
             } catch(InterruptedException e){Thread.currentThread().interrupt();return;}
@@ -242,7 +288,8 @@ public final class WorkerService extends Service {
             if(control.leaseLost){store.abandonCurrent(payload.getString("id"));return;}
             Object result;
             try {
-                java.util.function.BooleanSupplier shouldStop = () -> lanes.cancelledOrAwait(slotId,control.cancelled::get);
+                java.util.function.BooleanSupplier cancelled = control.cancelled::get;
+                java.util.function.BooleanSupplier shouldStop = () -> lanes.cancelledOrAwait(slotId,cancelled);
                 if (shouldStop.getAsBoolean()) throw new CancellationException();
                 String operation = payload.getString("operation");
                 if (!operation.equals("sha256") && !operation.equals("text.normalize"))

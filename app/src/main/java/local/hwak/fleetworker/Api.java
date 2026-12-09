@@ -20,8 +20,17 @@ final class Api {
     private final EffectOutbox effects;
     private final Profiles profiles;
     private final JSONArray capabilities;
-    volatile boolean claimWaitApplied;
-    static boolean appliedClaimWait(String path,String header){return path.equals("/v1/jobs/claim")&&header!=null&&header.matches("(?i).*(?:^|[,;\\s])wait=([1-9][0-9]*)(?:$|[,;\\s]).*");}
+    volatile int appliedWaitSeconds;
+    int requestedWaitSeconds = 20;
+    static int appliedSeconds(String header) {
+        if (header != null) for (String part : header.split("[,;]")) {
+            String[] pair = part.trim().split("=",2);
+            if (pair.length != 2 || !pair[0].trim().equalsIgnoreCase("wait")) continue;
+            try { return Math.max(0,Integer.parseInt(pair[1].trim())); }
+            catch (NumberFormatException ignored) { }
+        }
+        return 0;
+    }
     Api(Configuration c,Store store,JSONArray capabilities,Profiles profiles){config=c;effects=new EffectOutbox(store.effectPersistence());this.capabilities=capabilities;this.profiles=profiles;}
     static boolean carriesProfile(String path){return path.equals("/v1/workers/connect")||path.equals("/v1/workers/heartbeat")||path.equals("/v1/jobs/claim");}
     static String profileHeader(String path,JSONObject body,JSONArray defaults,Profiles profiles)throws Exception {
@@ -48,13 +57,13 @@ final class Api {
         if(config.workerId.isEmpty()&&!path.equals("/v1/workers/connect"))throw new IllegalStateException("worker_not_connected");
         String profile=profileHeader(path,body,capabilities,profiles);
         HttpsURLConnection c=openDirect(config.baseUrl+path);
-        c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setDoOutput(true);
+        c.setConnectTimeout(15000);c.setReadTimeout(path.equals("/v1/jobs/claim") ? (requestedWaitSeconds+10)*1000 : 30000);c.setInstanceFollowRedirects(false);c.setRequestMethod("POST");c.setDoOutput(true);
         c.setRequestProperty("Authorization","Bearer "+config.token);c.setRequestProperty("Content-Type","application/json");c.setRequestProperty("Accept","application/json");
         if(profile!=null)c.setRequestProperty("X-Worker-Profile",profile);
-        if(path.equals("/v1/jobs/claim"))c.setRequestProperty("Prefer","wait=20");
+        if(path.equals("/v1/jobs/claim"))c.setRequestProperty("Prefer","wait="+requestedWaitSeconds);
         byte[] raw=body.toString().getBytes(StandardCharsets.UTF_8);c.setFixedLengthStreamingMode(raw.length);
         boolean reusable=false;
-        try {try(java.io.OutputStream out=c.getOutputStream()){out.write(raw);}int status=c.getResponseCode();if(path.equals("/v1/jobs/claim"))claimWaitApplied=appliedClaimWait(path,c.getHeaderField("Preference-Applied"));if(status==204){reusable=true;return null;}if(status!=200)throw new Failure(status);try(InputStream in=c.getInputStream()){JSONObject result=new JSONObject(read(in));reusable=true;return result;}}
+        try {try(java.io.OutputStream out=c.getOutputStream()){out.write(raw);}int status=c.getResponseCode();if(path.equals("/v1/jobs/claim"))appliedWaitSeconds=appliedSeconds(c.getHeaderField("Preference-Applied"));if(status==204){reusable=true;return null;}if(status!=200)throw new Failure(status);try(InputStream in=c.getInputStream()){JSONObject result=new JSONObject(read(in));reusable=true;return result;}}
         finally {if(!reusable)c.disconnect();}
     }
     static String read(InputStream in)throws IOException {ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] b=new byte[8192];for(int n;(n=in.read(b))!=-1;)out.write(b,0,n);return out.toString(StandardCharsets.UTF_8.name());}

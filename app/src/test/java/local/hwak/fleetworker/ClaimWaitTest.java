@@ -27,12 +27,19 @@ public class ClaimWaitTest {
   other.init(null,null,null);
   assertNotSame(wrapper,Api.controlTls(other.getSocketFactory()));
  }
- @Test public void honorsOnlyAnActualClaimWaitPreference(){
-  assertTrue(Api.appliedClaimWait("/v1/jobs/claim","wait=20"));
-  assertTrue(Api.appliedClaimWait("/v1/jobs/claim","return=minimal, wait=20"));
-  assertFalse(Api.appliedClaimWait("/v1/jobs/claim",null));
-  assertFalse(Api.appliedClaimWait("/v1/jobs/claim","wait=0"));
-  assertFalse(Api.appliedClaimWait("/v1/jobs/claim","return=minimal"));
-  assertFalse(Api.appliedClaimWait("/v1/workers/heartbeat","wait=20"));
+ @Test public void honorsTheDurationActuallyAcceptedByTheGateway(){
+  assertEquals(20,Api.appliedSeconds("wait=20"));
+  assertEquals(50,Api.appliedSeconds("return=minimal, wait=50"));
+  assertEquals(0,Api.appliedSeconds(null));
+  assertEquals(0,Api.appliedSeconds("wait=0"));
+  assertEquals(0,Api.appliedSeconds("return=minimal"));
+  assertEquals(0,Api.appliedSeconds("wait=garbled"));
+ }
+ @Test public void batteryStandbyRequiresConsecutiveFullEmptyShortPolls(){
+  assertEquals(0,WorkerService.quietBatteryDelay(1,20,20_500));
+  assertEquals(0,WorkerService.quietBatteryDelay(2,20,2_000));
+  assertEquals(0,WorkerService.quietBatteryDelay(2,50,50_500));
+  assertEquals(20_000,WorkerService.quietBatteryDelay(2,20,20_500));
+  assertEquals(0,WorkerService.quietBatteryDelay(2,20,61_000));
  }
 }
