@@ -34,7 +34,7 @@ android {
         applicationId = "local.hwak.fleetworker"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("workerVersionCode").orElse("21").get().toInt()
+        versionCode = providers.gradleProperty("workerVersionCode").orElse("22").get().toInt()
         versionName = providers.gradleProperty("workerVersionName").orElse("0.8.5").get()
     }
     compileOptions {

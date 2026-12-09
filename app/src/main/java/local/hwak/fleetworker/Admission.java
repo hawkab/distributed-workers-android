@@ -1,11 +1,9 @@
 package local.hwak.fleetworker;
 
 import android.app.ActivityManager;
-import android.app.UiModeManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.res.Configuration;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
@@ -17,6 +15,7 @@ import org.json.JSONObject;
 
 final class Admission {
     private static final long BYTES_PER_JOB = 64L << 20;
+    static final long TV_LANE_BYTES = 32L << 20;
     private long priorTotal = -1, priorIdle;
     private long priorTime, priorAppCpu;
     private boolean procReadable = true, headroomSupported = true;
@@ -28,10 +27,20 @@ final class Admission {
         long reserve = heapMax / 4;
         if (lowMemory || heapFree <= reserve || systemFree <= 0 || thermal >= 2) return 0;
         long room = Math.min(heapFree - reserve, systemFree);
-        long memory = Math.min((heapMax - reserve) / BYTES_PER_JOB, active + room / BYTES_PER_JOB);
+        long laneBytes = tv ? TV_LANE_BYTES : BYTES_PER_JOB;
+        long memory = Math.min((heapMax - reserve) / laneBytes, active + room / laneBytes);
         if (memory < 1) return 0;
+        if (tv) {
+            // Reserve CPU capacity for the system and decoder even when no session is playing.
+            int maximum = plugged && !foreground && thermal == 0 && cores >= 3 ? 2 : 1;
+            if (cpu != null || headroom != null) {
+                double idleCores = cores * (cpu != null ? 1 - cpu : headroom);
+                maximum = Math.min(maximum, Math.max(0, active + (int)Math.floor(idleCores)));
+            }
+            return (int)Math.min(memory, Math.min(maximum, previous + 1));
+        }
         int maximum = plugged && !foreground && thermal == 0 ? Math.max(1, cores / 2) : 1;
-        double share = tv ? .20 : plugged ? .35 : .15;
+        double share = plugged ? .35 : .15;
         if (cpu != null) {
             maximum = Math.min(maximum, byLoad(cores, active, share, cpu));
         } else if (headroom != null) {
@@ -41,7 +50,7 @@ final class Admission {
         } else {
             // System-wide utilisation is unavailable to many Android apps. Admit a
             // second low-priority lane only on idle, plugged-in handhelds.
-            maximum = Math.min(maximum, tv || appCores >= share * cores ? 1 : 2);
+            maximum = Math.min(maximum, appCores >= share * cores ? 1 : 2);
         }
         return Math.max(0, (int)Math.min(memory, Math.min(maximum, previous + 1)));
     }
@@ -49,20 +58,19 @@ final class Admission {
         int n = active + (int)Math.floor((share - cpu) * cores);
         return active == 0 && cpu < share ? Math.max(1, n) : n;
     }
-    JSONObject sample(Context c, int active) throws Exception {
+    JSONObject sample(Context c, int active, TvPlaybackMonitor playback) throws Exception {
         ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
         c.getSystemService(ActivityManager.class).getMemoryInfo(m);
         PowerManager power = c.getSystemService(PowerManager.class);
         Intent b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         boolean plugged = b != null && (!b.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
                 || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0);
-        UiModeManager ui = c.getSystemService(UiModeManager.class);
-        boolean tv = ui != null && ui.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+        boolean tv = playback != null;
         int thermal = Build.VERSION.SDK_INT >= 29 ? power.getCurrentThermalStatus() : 0;
         Runtime r = Runtime.getRuntime();
         long free = r.maxMemory() - (r.totalMemory() - r.freeMemory());
         Double cpu = cpu();
-        boolean foreground = power.isInteractive() || power.isPowerSaveMode();
+        boolean foreground = power.isPowerSaveMode() || (tv ? playback.restricted() : power.isInteractive());
         Double headroom = plugged && !foreground && thermal == 0 && cpu == null ? headroom(c) : null;
         long now = SystemClock.elapsedRealtime(), used = android.os.Process.getElapsedCpuTime();
         double appCores = priorTime > 0 && now > priorTime ? (double)(used - priorAppCpu)/(now - priorTime) : 0;

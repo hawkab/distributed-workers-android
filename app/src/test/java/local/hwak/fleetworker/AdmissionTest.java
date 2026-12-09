@@ -23,6 +23,23 @@ public class AdmissionTest {
         assertEquals(1,capacity(true,false,0,null,null,3));
         assertEquals(0,capacity(true,false,0,.95,null,0));
     }
+    @Test public void televisionUsesTwoLightLanesOnlyWhileIdleAndCool() {
+        assertEquals(2, Admission.capacity(4,120*MB,128*MB,200*MB,false,true,false,true,0,null,null,0,0,1));
+        assertEquals(1, Admission.capacity(4,120*MB,128*MB,200*MB,false,true,true,true,0,null,null,0,2,2));
+        assertEquals(1, Admission.capacity(4,120*MB,128*MB,200*MB,false,true,false,true,1,null,null,0,0,2));
+        assertEquals(1, Admission.capacity(1,120*MB,128*MB,200*MB,false,true,false,true,0,null,null,0,0,1));
+        assertEquals(1, Admission.capacity(4,80*MB,128*MB,200*MB,false,true,false,true,0,null,null,0,0,1));
+        assertEquals(0, Admission.capacity(4,120*MB,128*MB,200*MB,false,true,false,true,2,null,null,0,0,2));
+        assertEquals(0, Admission.capacity(4,120*MB,128*MB,200*MB,false,true,false,true,0,.98,null,0,0,1));
+        assertEquals(0, Admission.capacity(4,120*MB,128*MB,200*MB,true,true,false,true,0,null,null,0,0,1));
+    }
+    @Test public void tvPlaybackIncludesBufferingAndSeekingButEndsOnPauseOrStop() {
+        assertTrue(TvPlaybackMonitor.activeState(android.media.session.PlaybackState.STATE_PLAYING));
+        assertTrue(TvPlaybackMonitor.activeState(android.media.session.PlaybackState.STATE_BUFFERING));
+        assertTrue(TvPlaybackMonitor.activeState(android.media.session.PlaybackState.STATE_FAST_FORWARDING));
+        assertFalse(TvPlaybackMonitor.activeState(android.media.session.PlaybackState.STATE_PAUSED));
+        assertFalse(TvPlaybackMonitor.activeState(android.media.session.PlaybackState.STATE_STOPPED));
+    }
     @Test public void memorySetsAHardCeilingForActiveAndNewJobs() {
         assertEquals(3, Admission.capacity(16, 250*MB, 256*MB, 800*MB, false,true,false,false,0,.01,null,0,2,3));
         assertEquals(0, Admission.capacity(8, 250*MB, 256*MB, 20*MB, false,true,false,false,0,.01,null,0,0,2));

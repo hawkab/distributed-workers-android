@@ -30,6 +30,11 @@ final class WorkerProfile {
             }
         }catch(RuntimeException ignored){}
         availableRam=availableMemory(availableRam,runtime.maxMemory(),runtime.totalMemory(),runtime.freeMemory());
+        if (execution != null && "television".equals(execution.optString("mode")) && availableRam != null) {
+            long room = Math.max(0, availableRam - runtime.maxMemory()/4);
+            availableRam = execution.optInt("max_concurrent_jobs") > 1
+                    ? Math.min(Admission.TV_LANE_BYTES, room) : room;
+        }
         try {
             File stateDirectory=context.getDatabasePath("worker.db").getParentFile();
             if(stateDirectory==null||!stateDirectory.isDirectory())stateDirectory=context.getFilesDir();

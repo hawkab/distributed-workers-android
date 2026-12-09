@@ -36,6 +36,7 @@ public final class WorkerService extends Service {
     private long modeRevision;
     private volatile long profileRevision;
     private volatile long lastConfirmedTraffic;
+    private TvPlaybackMonitor playback;
     private Boolean lastPlugged;
     private final BroadcastReceiver powerEvents = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent i) {
@@ -48,7 +49,7 @@ public final class WorkerService extends Service {
                 modeChanged(!plugged);
                 return;
             }
-            modeChanged(Intent.ACTION_POWER_DISCONNECTED.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)
+            modeChanged(Intent.ACTION_POWER_DISCONNECTED.equals(action) || (playback == null && Intent.ACTION_SCREEN_ON.equals(action))
                     || getSystemService(PowerManager.class).isPowerSaveMode());
         }
     };
@@ -80,6 +81,11 @@ public final class WorkerService extends Service {
         store = Store.get(this);
         notification();
         running = this;
+        android.app.UiModeManager ui = getSystemService(android.app.UiModeManager.class);
+        if (ui != null && ui.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) {
+            playback = new TvPlaybackMonitor(this, this::modeChanged);
+            playback.start();
+        }
         IntentFilter filter = new IntentFilter(Intent.ACTION_POWER_CONNECTED);
         filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
         filter.addAction(Intent.ACTION_BATTERY_CHANGED);
@@ -95,6 +101,10 @@ public final class WorkerService extends Service {
             if (id == 0 || Store.get(this,id).hasWork()) startSlot(id);
         }
         threads.execute(this::monitor);
+    }
+    static void mediaAccessChanged() {
+        WorkerService service = running;
+        if (service != null && service.playback != null) service.playback.refreshSessions();
     }
     private void modeChanged(boolean restrict) {
         synchronized (modeEvents) {
@@ -123,7 +133,7 @@ public final class WorkerService extends Service {
                 synchronized (modeEvents) { revision = modeRevision; }
                 int busy = 0;
                 for (Slot slot : slots.values()) if (slot.active.get() != null) busy++;
-                JSONObject sample = admission.sample(this, busy);
+                JSONObject sample = admission.sample(this, busy, playback);
                 int capacity = sample.getInt("max_concurrent_jobs");
                 String mode = sample.getString("mode");
                 boolean changed;
@@ -447,6 +457,7 @@ public final class WorkerService extends Service {
     private void pause(long millis)throws InterruptedException {synchronized(wake){wake.wait(millis);}}
     private void pauseQuiet(long millis){try{pause(millis);}catch(InterruptedException e){Thread.currentThread().interrupt();}}
     @Override public void onDestroy(){closed.set(true);unregisterReceiver(powerEvents);
+        if (playback != null) playback.close();
         if (Build.VERSION.SDK_INT >= 29 && thermalListener != null)
             getSystemService(PowerManager.class).removeThermalStatusListener(thermalListener);
         modeChanged(true);for(Slot slot:slots.values()){Job job=slot.active.get();if(job!=null)job.cancel();}signal();threads.shutdownNow();running=null;super.onDestroy();}

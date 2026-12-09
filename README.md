@@ -351,7 +351,7 @@ refresh device presence, so a separate heartbeat is needed only for a policy
 refresh, a mode change or a lapse in traffic. Unused execution lanes sleep until
 the power budget changes. The worker does not acquire a wake lock.
 
-On external power, an idle device can run concurrent jobs within CPU, thermal,
+On external power, an idle handheld can run concurrent jobs within CPU, thermal,
 system-memory and app-heap budgets. If Android hides CPU usage and has no CPU
 headroom estimate, a cool, noninteractive handheld may use two lanes while app
 CPU usage stays low. An interactive screen, power saver or mild thermal pressure
@@ -359,6 +359,16 @@ limits concurrency to one. Moderate heat or low memory stops new admission.
 Unplugging serializes existing work at script and transfer boundaries. An
 in-flight system call can finish. Each slot retains its own durable journal and
 lease, including across service restarts.
+
+On Android TV, grant the worker notification access in system settings to enable
+media-session observation. All notification types are excluded. The worker uses
+only playback state and active media audio, including playback from a muted
+player with a media session. An idle TV may run two background jobs even with
+the screen on. Starting playback serializes work at the next execution boundary;
+pausing or stopping restores the second lane when resources permit. Without
+media-session access the TV stays at one lane. Two lanes each budget 32 MiB with
+a separate quarter-heap reserve. Thermal, system-memory and measured CPU
+pressure can reduce admission further.
 
 <!-- fleet-examples:start -->
 ## Runnable examples and measured results
