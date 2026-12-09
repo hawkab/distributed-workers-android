@@ -11,6 +11,7 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import java.net.URLEncoder;
 import java.time.Instant;
 import java.util.concurrent.CancellationException;
@@ -31,6 +32,8 @@ public final class WorkerService extends Service {
     private volatile JSONObject execution=new JSONObject();
     private final Admission admission=new Admission();
     private final Object wake=new Object();
+    private static final long PRESENCE_MS = 15_000;
+    private static final long IDLE_PRESENCE_MS = 60_000;
     private final ExecutorService threads=Executors.newCachedThreadPool();
     private Store store;
     
@@ -57,7 +60,35 @@ public final class WorkerService extends Service {
     private synchronized void startSlot(int id){if(slots.containsKey(id))return;Slot slot=new Slot(id);slots.put(id,slot);threads.execute(slot::workLoop);threads.execute(slot::heartbeatLoop);}
     private boolean anyWork(){for(Slot s:slots.values())if(s.claiming||s.active.get()!=null||s.store.hasWork())return true;return false;}
     private JSONObject advertised()throws Exception{JSONObject p=new JSONObject(execution.toString());if(updating)p.put("max_concurrent_jobs",0);return p;}
-    private void monitor(){android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);while(!closed.get()){try{int n=0;for(Slot s:slots.values())if(s.active.get()!=null)n++;execution=admission.sample(this,n);target=execution.getInt("max_concurrent_jobs");store.executionBudget(execution.toString(),n);if(target>1)startSlot(1);pause(2000);}catch(InterruptedException e){Thread.currentThread().interrupt();return;}catch(Exception e){target=1;pauseQuiet(2000);}}}
+    private void monitor() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        while (!closed.get()) {
+            try {
+                int busy = 0;
+                for (Slot slot : slots.values()) if (slot.active.get() != null) busy++;
+                JSONObject sample = admission.sample(this, busy);
+                execution = sample;
+                target = sample.getInt("max_concurrent_jobs");
+                store.executionBudget(sample.toString(), busy);
+                if (target > 1) startSlot(1);
+                pause(busy == 0 && target > 0 && onBattery() ? PRESENCE_MS : 2000);
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception error) {
+                target = 1;
+                pauseQuiet(2000);
+            }
+        }
+    }
+    private boolean onBattery() {
+        return "mobile_battery".equals(execution.optString("mode"));
+    }
+    static long presenceInterval(boolean battery, boolean busy, long now, long lastClaim) {
+        // A successful long poll already refreshes presence on the server.
+        boolean recentlyClaimed = lastClaim > 0 && now - lastClaim <= IDLE_PRESENCE_MS;
+        return battery && !busy && recentlyClaimed ? IDLE_PRESENCE_MS : PRESENCE_MS;
+    }
     static String executionFailureCode(Exception error) {
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
         for (Throwable cause = error; cause != null && seen.add(cause); cause = cause.getCause()) {
@@ -69,6 +100,8 @@ public final class WorkerService extends Service {
 
     private final class Slot{
         final int slotId;final Store store;final WorkerConnection connection=new WorkerConnection();final AtomicReference<Job> active=new AtomicReference<>();volatile boolean claiming;
+        final Object heartbeatWake = new Object();
+        volatile long lastSuccessfulClaim;
         Slot(int id){slotId=id;store=Store.get(WorkerService.this,id);}
     private void workLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
@@ -95,6 +128,7 @@ public final class WorkerService extends Service {
                 }
                 store.setState("worker_state","idle");
                 JSONObject response;claiming=true;try{if(updating&&slotId!=0)continue;response=api.post("/v1/jobs/claim",new JSONObject().put("worker_id",config.workerId).put("capabilities",capabilities()).put("slot_id",slotId));}finally{claiming=false;}
+                lastSuccessfulClaim=SystemClock.elapsedRealtime();backoff=1000;
                 if(response==null){if(!api.claimWaitApplied)pause(5000);continue;}
                 JSONObject job=response.getJSONObject("job");job.getString("id");job.getString("attempt_id");job.get("fencing_token");
                 store.claimed(job);backoff=1000;
@@ -125,7 +159,7 @@ public final class WorkerService extends Service {
         store.acknowledged(id,attempt);store.setState("last_job_id",id);store.setState("last_job_status",completion.optString("status"));store.setState("last_error","");return true;
     }
     private void runJob(Api api,Configuration config,JSONObject payload)throws Exception {
-        Job control=new Job(payload);active.set(control);store.setState("worker_state","running");
+        Job control=new Job(payload);active.set(control);notifyHeartbeat();store.setState("worker_state","running");
         try {
             heartbeatJob(api,config,control);
             if(control.leaseLost){store.abandonCurrent(payload.getString("id"));return;}
@@ -150,7 +184,7 @@ public final class WorkerService extends Service {
             catch(StackOverflowError e){if(closed.get())return;saveCompletion(config,payload,"failed",JSONObject.NULL,"script_stack_exhausted");return;}
             catch(OutOfMemoryError e){if(closed.get())return;saveCompletion(config,payload,"failed",JSONObject.NULL,"script_memory_exhausted");return;}
             if(!closed.get())saveCompletion(config,payload,"succeeded",result,null);
-        }finally {if(control.network!=null)control.network.close();active.compareAndSet(control,null);}
+        }finally {if(control.network!=null)control.network.close();active.compareAndSet(control,null);notifyHeartbeat();}
     }
     private void saveCompletion(Configuration config,JSONObject payload,String status,Object result,String code)throws Exception {
         JSONObject completion=identity(config,payload).put("job_id",payload.getString("id")).put("status",status).put("result",result);
@@ -164,36 +198,89 @@ public final class WorkerService extends Service {
         store.completion(payload,completion);store.setState("worker_state","uploading");
     }
     private void heartbeatLoop() {
-        long nextWorker=0;
-        while(!closed.get()) {
-            try {
-                Configuration config=connectedConfiguration();if(config==null){pause(1000);continue;}Api api=api(config);long now=System.currentTimeMillis();
-                if(slotId==0 && now>=nextWorker) {
-                    JSONObject body=new JSONObject().put("worker_id",config.workerId).put("version_code",BuildConfig.VERSION_CODE).put("version_name",BuildConfig.VERSION_NAME).put("capabilities",capabilities()).put("abis",new JSONArray(Build.SUPPORTED_ABIS)).put("state",store.getState("worker_state","starting"));
-                    for(Slot slot:slots.values()){
-                        Job current=slot.active.get();
-                        if(current!=null){body.put("active_job_id",current.payload.optString("id"));body.put("state","executing");break;}
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        long nextPresence = 0;
+        long presenceRetry = 3000;
+        long nextLeaseRetry = 0;
+        Job previous = null;
+        while (!closed.get()) {
+            Job job = active.get();
+            if (job != previous) { nextLeaseRetry = 0; previous = job; }
+            long now = SystemClock.elapsedRealtime();
+            boolean renew = job != null && !job.cancelled.get() && !job.leaseLost
+                    && now >= Math.max(job.nextHeartbeat, nextLeaseRetry);
+            boolean presence = slotId == 0 && now >= nextPresence;
+            if (renew || presence) {
+                try {
+                    Configuration config = connectedConfiguration();
+                    if (config == null) throw new IllegalStateException("worker_not_connected");
+                    Api api = api(config);
+                    // Renew an active lease first, even if a device presence update just failed.
+                    if (renew) heartbeatJob(api, config, job);
+                    if (presence) {
+                        sendPresence(api, config);
+                        now = SystemClock.elapsedRealtime();
+                        nextPresence = now + presenceInterval(onBattery(), job != null, now, lastSuccessfulClaim);
+                        presenceRetry = 3000;
                     }
-                    JSONObject policy=api.post("/v1/workers/heartbeat",body);
-                    if(policy!=null && policy.has("update_poll_seconds") && policy.getLong("update_poll_seconds")>0)store.setState("update_poll_seconds",Long.toString(policy.getLong("update_poll_seconds")));
-                    store.setState("last_heartbeat_at",Long.toString(now));nextWorker=now+15000;
+                } catch (Exception error) {
+                    invalidateRejectedConnection(error);
+                    store.setState("last_error", connectionError(error, "heartbeat_unavailable"));
+                    now = SystemClock.elapsedRealtime();
+                    if (renew) nextLeaseRetry = now + 3000;
+                    if (presence) {
+                        nextPresence = now + presenceRetry;
+                        if (job == null) presenceRetry = Math.min(IDLE_PRESENCE_MS, presenceRetry * 2);
+                    }
                 }
-                Job job=active.get();if(job!=null && now>=job.nextHeartbeat)heartbeatJob(api,config,job);
-                pause(1000);
-            }catch(InterruptedException e){Thread.currentThread().interrupt();return;}
-            catch(Exception e){invalidateRejectedConnection(e);store.setState("last_error",connectionError(e,"heartbeat_unavailable"));pauseQuiet(3000);}
+            }
+            long due = slotId == 0 ? nextPresence : Long.MAX_VALUE;
+            if (job != null && !job.cancelled.get() && !job.leaseLost)
+                due = Math.min(due, Math.max(job.nextHeartbeat, nextLeaseRetry));
+            // An unused secondary slot sleeps until it owns a job. Checking the identity
+            // under the same lock as notification also covers arrival just before wait().
+            synchronized (heartbeatWake) {
+                if (closed.get() || active.get() != job) continue;
+                try {
+                    if (due == Long.MAX_VALUE) heartbeatWake.wait();
+                    else {
+                        long delay = due - SystemClock.elapsedRealtime();
+                        if (delay > 0) heartbeatWake.wait(delay);
+                    }
+                } catch (InterruptedException stopped) { Thread.currentThread().interrupt(); return; }
+            }
         }
+    }
+    private void notifyHeartbeat() {
+        synchronized (heartbeatWake) { heartbeatWake.notifyAll(); }
+    }
+    private void sendPresence(Api api, Configuration config) throws Exception {
+        JSONObject body = new JSONObject().put("worker_id", config.workerId)
+                .put("version_code", BuildConfig.VERSION_CODE).put("version_name", BuildConfig.VERSION_NAME)
+                .put("capabilities", capabilities()).put("abis", new JSONArray(Build.SUPPORTED_ABIS))
+                .put("state", store.getState("worker_state", "starting"));
+        for (Slot slot : slots.values()) {
+            Job current = slot.active.get();
+            if (current != null) {
+                body.put("active_job_id", current.payload.optString("id")).put("state", "executing");
+                break;
+            }
+        }
+        JSONObject policy = api.post("/v1/workers/heartbeat", body);
+        if (policy != null && policy.optLong("update_poll_seconds") > 0)
+            store.setState("update_poll_seconds", Long.toString(policy.getLong("update_poll_seconds")));
+        store.setState("last_heartbeat_at", Long.toString(System.currentTimeMillis()));
     }
     private void heartbeatJob(Api api,Configuration config,Job job)throws Exception {
         synchronized(job) {
-            if(job.leaseLost)return;
+            if(job.leaseLost || active.get()!=job || SystemClock.elapsedRealtime()<job.nextHeartbeat)return;
             JSONObject progress=new JSONObject().put("state","executing");Object value=new JSONTokener(job.progress).nextValue();progress.put("value",value);
             String checkpoint=store.checkpoint(job.payload.getString("id"));if(!checkpoint.equals("null"))progress.put("checkpoint",new JSONTokener(checkpoint).nextValue());
             try {
                 JSONObject response=api.post("/v1/jobs/"+path(job.payload.getString("id"))+"/heartbeat",identity(config,job.payload).put("progress",progress));
                 long delay=15000;
                     if(response!=null){if(response.optBoolean("cancel_requested"))job.cancel();String until=response.optString("lease_until","");if(!until.isEmpty()){try{long remaining=Instant.parse(until).toEpochMilli()-System.currentTimeMillis();if(remaining>0)delay=Math.max(1000,Math.min(15000,remaining/3));}catch(Exception ignored){}}}
-                job.nextHeartbeat=System.currentTimeMillis()+delay;
+                job.nextHeartbeat=SystemClock.elapsedRealtime()+delay;
             }catch(Api.Failure e){if(e.status==404 || e.status==409){job.leaseLost=true;job.cancel();store.setState("last_error","lease_lost");return;}throw e;}
         }
     }

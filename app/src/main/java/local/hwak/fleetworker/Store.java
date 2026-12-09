@@ -28,7 +28,13 @@ final class Store extends SQLiteOpenHelper {
     }
     synchronized JSONObject current() { return queryJson("SELECT payload FROM current_job WHERE singleton=1",null); }
     synchronized JSONObject nextCompletion() { return queryJson("SELECT payload FROM outbox ORDER BY rowid LIMIT 1",null); }
-    synchronized boolean hasWork() { return current()!=null || nextCompletion()!=null || nextEffect()!=null; }
+    synchronized boolean hasWork() {
+        String sql = "SELECT EXISTS(SELECT 1 FROM current_job) OR EXISTS(SELECT 1 FROM outbox)"
+                + " OR EXISTS(SELECT 1 FROM state WHERE name GLOB 'effect_finish:*')";
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, null)) {
+            return cursor.moveToFirst() && cursor.getInt(0) != 0;
+        }
+    }
     synchronized JSONObject nextEffect() { return queryJson("SELECT value FROM state WHERE name GLOB 'effect_finish:*' ORDER BY rowid LIMIT 1",null); }
     EffectOutbox.Persistence effectPersistence(){return new EffectOutbox.Persistence(){
         public void put(String key,JSONObject record){setState("effect_finish:"+key,record.toString());}
@@ -82,9 +88,15 @@ final class Store extends SQLiteOpenHelper {
         savedExecutionBudget = budget;
         savedParallelJobs = jobs;
     }
+    // These scalar UI/policy values can be reported repeatedly during one idle period.
+    // Durable job state and outbox writes still follow their original transactions.
+    private final java.util.Map<String,String> stableState = new java.util.HashMap<>();
     synchronized void setState(String name,String value) {
+        boolean stable = name.equals("worker_state") || name.equals("last_error") || name.equals("update_poll_seconds");
+        if (stable && value.equals(stableState.get(name))) return;
         ContentValues v=new ContentValues();v.put("name",name);v.put("value",value);
         if(getWritableDatabase().insertWithOnConflict("state",null,v,SQLiteDatabase.CONFLICT_REPLACE)==-1) throw new IllegalStateException("state_write_failed");
+        if (stable) stableState.put(name, value);
     }
     synchronized String getState(String name,String fallback) {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT value FROM state WHERE name=?",new String[]{name})){return c.moveToFirst()?c.getString(0):fallback;}

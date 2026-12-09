@@ -65,6 +65,11 @@ Private signing material and per-device credentials stay outside this repository
 The owner approves the first installation manually. Deployment is handled by the
 main operator; this project does not silently initiate a first install.
 
+After wireless maintenance, close the debugging connection with
+`adb disconnect <device-ip:port>`. A long-lived ADB connection can wake the
+Wi-Fi radio while the screen is off. The worker receives jobs over its own
+HTTPS connection and remains paired for the next maintenance session.
+
 `ControlReceiver` is exported **under android.permission.DUMP**, available to an
 authorized ADB shell. It accepts explicit broadcasts with these actions:
 

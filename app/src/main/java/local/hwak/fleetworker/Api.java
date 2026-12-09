@@ -29,9 +29,19 @@ final class Api {
         JSONArray advertised=body.optJSONArray("capabilities");
         return profiles.header(advertised==null?defaults:advertised);
     }
+    private static javax.net.ssl.SSLSocketFactory platformTls;
+    private static DirectTlsSockets directTls;
+    static synchronized DirectTlsSockets controlTls(javax.net.ssl.SSLSocketFactory tls) {
+        // HTTPS keep-alive pools include the TLS factory in the connection key.
+        if (platformTls != tls) {
+            directTls = new DirectTlsSockets(tls);
+            platformTls = tls;
+        }
+        return directTls;
+    }
     static HttpsURLConnection openDirect(String address)throws IOException {
         HttpsURLConnection connection=(HttpsURLConnection)new URL(address).openConnection(java.net.Proxy.NO_PROXY);
-        connection.setSSLSocketFactory(new DirectTlsSockets(connection.getSSLSocketFactory()));return connection;
+        connection.setSSLSocketFactory(controlTls(connection.getSSLSocketFactory()));return connection;
     }
     boolean flushEffect()throws Exception{return effects.flushOne((path,body)->post(path,body));}
     JSONObject post(String path,JSONObject body)throws Exception {
