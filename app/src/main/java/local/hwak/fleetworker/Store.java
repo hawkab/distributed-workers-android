@@ -12,7 +12,38 @@ final class Store extends SQLiteOpenHelper {
     private static final java.util.Map<Integer,Store> instances=new java.util.HashMap<>();
     static synchronized Store get(Context c) { return get(c,0); }
     static synchronized Store get(Context c,int slot) { return instances.computeIfAbsent(slot,k->new Store(c.getApplicationContext(),k)); }
-    static synchronized boolean hasAnyWork(Context c) { for(int i=0;i<2;i++)if(get(c,i).hasWork())return true;return false; }
+    static java.util.Set<Integer> existingSlots(Context c) {
+        java.util.Set<Integer> ids = new java.util.TreeSet<>();
+        ids.add(0);
+        for (String file : c.databaseList()) {
+            if (!file.startsWith("worker-slot-") || !file.endsWith(".db")) continue;
+            try {
+                int id = Integer.parseInt(file.substring("worker-slot-".length(), file.length()-3));
+                if (id > 0 && file.equals("worker-slot-"+id+".db")) ids.add(id);
+            } catch (NumberFormatException ignored) { }
+        }
+        return ids;
+    }
+    static synchronized boolean hasAnyWork(Context c) {
+        for (int id : existingSlots(c)) if (get(c,id).hasWork()) return true;
+        return false;
+    }
+    static JSONObject serviceStatus(Context c) throws org.json.JSONException {
+        JSONObject base = get(c).status();
+        int jobs = base.has("active_job_id") ? 1 : 0;
+        for (int id : existingSlots(c)) {
+            if (id == 0) continue;
+            JSONObject extra = get(c,id).status();
+            for (String k : new String[]{"outbox","effect_outbox","effect_delivery_rejected"})
+                base.put(k,base.optInt(k)+extra.optInt(k));
+            if (extra.has("active_job_id")) {
+                jobs++;
+                if (!base.has("active_job_id")) base.put("active_job_id",extra.get("active_job_id"));
+            }
+        }
+        base.put("parallel_jobs", Integer.toString(jobs));
+        return base;
+    }
     private Store(Context c,int slot) { super(c, slot==0?"worker.db":"worker-slot-"+slot+".db", null, 1); setWriteAheadLoggingEnabled(true); }
     @Override public void onConfigure(SQLiteDatabase db) { db.execSQL("PRAGMA synchronous=FULL"); }
     @Override public void onCreate(SQLiteDatabase db) {
@@ -68,25 +99,6 @@ final class Store extends SQLiteOpenHelper {
     }
     synchronized String checkpoint(String id) {
         try(Cursor c=getReadableDatabase().rawQuery("SELECT payload FROM checkpoints WHERE job_id=?",new String[]{id})){return c.moveToFirst()?c.getString(0):"null";}
-    }
-    private String savedExecutionBudget;
-    private int savedParallelJobs = -1;
-
-    synchronized void executionBudget(String budget, int jobs) {
-        boolean budgetChanged = !budget.equals(savedExecutionBudget);
-        boolean jobsChanged = jobs != savedParallelJobs;
-        if (!budgetChanged && !jobsChanged) return;
-        SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
-        try {
-            if (budgetChanged) setState("execution_budget", budget);
-            if (jobsChanged) setState("parallel_jobs", Integer.toString(jobs));
-            db.setTransactionSuccessful();
-        } finally {
-            db.endTransaction();
-        }
-        savedExecutionBudget = budget;
-        savedParallelJobs = jobs;
     }
     // These scalar UI/policy values can be reported repeatedly during one idle period.
     // Durable job state and outbox writes still follow their original transactions.

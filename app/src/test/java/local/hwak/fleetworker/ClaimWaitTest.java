@@ -2,13 +2,20 @@ package local.hwak.fleetworker;
 import org.junit.Test;
 import static org.junit.Assert.*;
 public class ClaimWaitTest {
- @Test public void onlyAnIdleBatteryWorkerWithRecentClaimsCanSpacePresenceReports() {
+ @Test public void batteryUsesConfirmedClaimsOrActiveLeaseForPresence() {
   long now=150_000;
   assertEquals(60_000,WorkerService.presenceInterval(true,false,now,now-20_000));
-  assertEquals(15_000,WorkerService.presenceInterval(true,true,now,now-20_000));
+  assertEquals(60_000,WorkerService.presenceInterval(true,true,now,now-20_000));
   assertEquals(15_000,WorkerService.presenceInterval(false,false,now,now-20_000));
   assertEquals(15_000,WorkerService.presenceInterval(true,false,now,now-60_001));
   assertEquals(15_000,WorkerService.presenceInterval(true,false,1_000,0));
+ }
+ @Test public void recentTrafficDefersOnlyRedundantBatteryPresence() {
+  assertEquals(110_000,WorkerService.deferPresence(100_000,50_000,200_000,true,false));
+  assertEquals(103_000,WorkerService.deferPresence(100_000,90_000,103_000,true,false));
+  assertEquals(100_000,WorkerService.deferPresence(100_000,30_000,200_000,true,false));
+  assertEquals(100_000,WorkerService.deferPresence(100_000,90_000,200_000,true,true));
+  assertEquals(100_000,WorkerService.deferPresence(100_000,90_000,200_000,false,false));
  }
  @Test public void controlRequestsShareTheFactoryOnlyWhilePlatformTrustIsTheSame() throws Exception {
   javax.net.ssl.SSLContext context=javax.net.ssl.SSLContext.getInstance("TLS");

@@ -6,6 +6,8 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.Service;
 import android.content.Context;
+import android.content.BroadcastReceiver;
+import android.content.IntentFilter;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
@@ -27,7 +29,21 @@ public final class WorkerService extends Service {
     private static volatile WorkerService running;
     private final AtomicBoolean closed=new AtomicBoolean();
     private final java.util.concurrent.ConcurrentHashMap<Integer,Slot> slots=new java.util.concurrent.ConcurrentHashMap<>();
-    private volatile int target=1;
+    private volatile int target;
+    private final WorkerConnection connection = new WorkerConnection();
+    private final ExecutionLanes lanes = new ExecutionLanes();
+    private final Object modeEvents = new Object();
+    private long modeRevision;
+    private volatile long profileRevision;
+    private volatile long lastConfirmedTraffic;
+    private final BroadcastReceiver powerEvents = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String action = i.getAction();
+            modeChanged(Intent.ACTION_POWER_DISCONNECTED.equals(action) || Intent.ACTION_SCREEN_ON.equals(action)
+                    || getSystemService(PowerManager.class).isPowerSaveMode());
+        }
+    };
+    private android.os.PowerManager.OnThermalStatusChangedListener thermalListener;
     private volatile boolean updating;
     private volatile JSONObject execution=new JSONObject();
     private final Admission admission=new Admission();
@@ -37,10 +53,10 @@ public final class WorkerService extends Service {
     private final ExecutorService threads=Executors.newCachedThreadPool();
     private Store store;
     
-    static final class Job {
+    final class Job {
         final JSONObject payload;final AtomicBoolean cancelled=new AtomicBoolean();volatile boolean leaseLost;volatile String progress="{}";volatile long nextHeartbeat;volatile NetworkOperations network;
         Job(JSONObject p){payload=p;}
-        void cancel(){cancelled.set(true);NetworkOperations n=network;if(n!=null)n.cancel();}
+        void cancel(){cancelled.set(true);lanes.signal();NetworkOperations n=network;if(n!=null)n.cancel();}
     }
     static void start(Context c,boolean update) {
         if(update)Store.get(c).setState("update_requested","true");
@@ -50,7 +66,36 @@ public final class WorkerService extends Service {
     }
     static void cancelCurrent(){WorkerService s=running;if(s!=null){for(Slot slot:s.slots.values()){Job j=slot.active.get();if(j!=null)j.cancel();}}}
     @Override public IBinder onBind(Intent intent){return null;}
-    @Override public void onCreate(){super.onCreate();store=Store.get(this);notification();running=this;startSlot(0);if(Store.get(this,1).hasWork())startSlot(1);threads.execute(this::monitor);}
+    @Override public void onCreate() {
+        super.onCreate();
+        store = Store.get(this);
+        notification();
+        running = this;
+        IntentFilter filter = new IntentFilter(Intent.ACTION_POWER_CONNECTED);
+        filter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        registerReceiver(powerEvents, filter);
+        if (Build.VERSION.SDK_INT >= 29) {
+            thermalListener = status -> modeChanged(status >= PowerManager.THERMAL_STATUS_LIGHT);
+            getSystemService(PowerManager.class).addThermalStatusListener(thermalListener);
+        }
+        for (int id : Store.existingSlots(this)) {
+            if (id == 0 || Store.get(this,id).hasWork()) startSlot(id);
+        }
+        threads.execute(this::monitor);
+    }
+    private void modeChanged(boolean restrict) {
+        synchronized (modeEvents) {
+            if (restrict) {
+                target = Math.min(1,target);
+                lanes.setSingle(true);
+            }
+            modeRevision++;
+            modeEvents.notifyAll();
+        }
+    }
     @Override public int onStartCommand(Intent intent,int flags,int id){notification();signal();return START_STICKY;}
     private void notification() {
         NotificationManager manager=getSystemService(NotificationManager.class);NotificationChannel channel=new NotificationChannel("fleet_worker","Fleet Worker",NotificationManager.IMPORTANCE_MIN);channel.setShowBadge(false);manager.createNotificationChannel(channel);
@@ -64,19 +109,40 @@ public final class WorkerService extends Service {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         while (!closed.get()) {
             try {
+                long revision;
+                synchronized (modeEvents) { revision = modeRevision; }
                 int busy = 0;
                 for (Slot slot : slots.values()) if (slot.active.get() != null) busy++;
                 JSONObject sample = admission.sample(this, busy);
-                execution = sample;
-                target = sample.getInt("max_concurrent_jobs");
-                store.executionBudget(sample.toString(), busy);
-                if (target > 1) startSlot(1);
-                pause(busy == 0 && target > 0 && onBattery() ? PRESENCE_MS : 2000);
+                int capacity = sample.getInt("max_concurrent_jobs");
+                String mode = sample.getString("mode");
+                boolean changed;
+                synchronized (modeEvents) {
+                    if (modeRevision != revision) continue;
+                    changed = capacity != target || capacity != execution.optInt("max_concurrent_jobs", -1)
+                            || !mode.equals(execution.optString("mode"));
+                    execution = sample;
+                    target = capacity;
+                    lanes.setSingle(capacity <= 1);
+                    if (changed) profileRevision++;
+                }
+                if (changed) {
+                    // High-frequency telemetry stays in the live gateway profile.
+                    store.setState("execution_budget", sample.toString());
+                    for (int i = 0; i < capacity; i++) startSlot(i);
+                    signal();
+                    Slot primary = slots.get(0);
+                    if (primary != null) primary.notifyHeartbeat();
+                }
+                synchronized (modeEvents) {
+                    if (revision == modeRevision && !closed.get())
+                        modeEvents.wait(onBattery() ? IDLE_PRESENCE_MS : busy == 0 ? PRESENCE_MS : 5000);
+                }
             } catch (InterruptedException stopped) {
                 Thread.currentThread().interrupt();
                 return;
             } catch (Exception error) {
-                target = 1;
+                modeChanged(true);
                 pauseQuiet(2000);
             }
         }
@@ -87,7 +153,12 @@ public final class WorkerService extends Service {
     static long presenceInterval(boolean battery, boolean busy, long now, long lastClaim) {
         // A successful long poll already refreshes presence on the server.
         boolean recentlyClaimed = lastClaim > 0 && now - lastClaim <= IDLE_PRESENCE_MS;
-        return battery && !busy && recentlyClaimed ? IDLE_PRESENCE_MS : PRESENCE_MS;
+        // An active lease heartbeat also refreshes server-side device presence.
+        return battery && (busy || recentlyClaimed) ? IDLE_PRESENCE_MS : PRESENCE_MS;
+    }
+    static long deferPresence(long now, long lastTraffic, long policyDue, boolean battery, boolean profileDue) {
+        if (!battery || profileDue || lastTraffic <= 0 || lastTraffic > now) return now;
+        return Math.max(now, Math.min(lastTraffic + IDLE_PRESENCE_MS, policyDue));
     }
     static String executionFailureCode(Exception error) {
         java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
@@ -99,15 +170,21 @@ public final class WorkerService extends Service {
     }
 
     private final class Slot{
-        final int slotId;final Store store;final WorkerConnection connection=new WorkerConnection();final AtomicReference<Job> active=new AtomicReference<>();volatile boolean claiming;
+        final int slotId;final Store store;final AtomicReference<Job> active=new AtomicReference<>();volatile boolean claiming;
         final Object heartbeatWake = new Object();
-        volatile long lastSuccessfulClaim;
+
         Slot(int id){slotId=id;store=Store.get(WorkerService.this,id);}
     private void workLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         long backoff=1000;
         while(!closed.get()) {
             try {
+                synchronized (wake) {
+                    if (slotId >= target && !store.hasWork()) {
+                        while (!closed.get() && slotId >= target) wake.wait();
+                        continue;
+                    }
+                }
                 Configuration config=connectedConfiguration();if(config==null){store.setState("worker_state","unconfigured");pause(5000);continue;}
                 Api api=api(config);
                 if(api.flushEffect()){backoff=1000;continue;}
@@ -120,15 +197,15 @@ public final class WorkerService extends Service {
                     store.setState("update_requested","false");store.setState("last_update_check",Long.toString(now));
                     try {new Updater(WorkerService.this,store).check(config);}catch(Exception e){store.setState("update_state","check_failed");store.setState("last_error","update_check_failed");}
                     if(store.getState("update_state","").equals("committing")){pause(1000);continue;}
-                    updating=false;
+                    updating=false;signal();
                 }
                 if(UpdatePolicy.blocksClaims(store.getState("update_state",""))) {
                     try{new Updater(WorkerService.this,store).check(config);}catch(Exception e){store.setState("last_error","update_reconcile_failed");}
                     if(UpdatePolicy.blocksClaims(store.getState("update_state",""))){store.setState("worker_state","updating");pause(1000);continue;}
                 }
                 store.setState("worker_state","idle");
-                JSONObject response;claiming=true;try{if(updating&&slotId!=0)continue;response=api.post("/v1/jobs/claim",new JSONObject().put("worker_id",config.workerId).put("capabilities",capabilities()).put("slot_id",slotId));}finally{claiming=false;}
-                lastSuccessfulClaim=SystemClock.elapsedRealtime();backoff=1000;
+                JSONObject response;claiming=true;try{if(slotId>=target||(updating&&slotId!=0))continue;response=api.post("/v1/jobs/claim",new JSONObject().put("worker_id",config.workerId).put("capabilities",capabilities()).put("slot_id",slotId));}finally{claiming=false;}
+                lastConfirmedTraffic=SystemClock.elapsedRealtime();backoff=1000;
                 if(response==null){if(!api.claimWaitApplied)pause(5000);continue;}
                 JSONObject job=response.getJSONObject("job");job.getString("id");job.getString("attempt_id");job.get("fencing_token");
                 store.claimed(job);backoff=1000;
@@ -141,7 +218,7 @@ public final class WorkerService extends Service {
         return connection.ensure(new WorkerConnection.Persistence(){
             @Override public Configuration load(){return Configuration.load(WorkerService.this);}
             @Override public Configuration assign(Configuration expected,String workerId){return Configuration.acceptServerId(WorkerService.this,expected,workerId);}
-            @Override public void policy(JSONObject response)throws Exception {if(response.has("update_poll_seconds")&&response.getLong("update_poll_seconds")>0)store.setState("update_poll_seconds",Long.toString(response.getLong("update_poll_seconds")));}
+            @Override public void policy(JSONObject response)throws Exception {if(response.has("update_poll_seconds")&&response.getLong("update_poll_seconds")>0)WorkerService.this.store.setState("update_poll_seconds",Long.toString(response.getLong("update_poll_seconds")));}
         },configured->api(configured).post("/v1/workers/connect",new JSONObject()));
     }
     private void invalidateRejectedConnection(Exception error){if(error instanceof Api.Failure&&(((Api.Failure)error).status==401||((Api.Failure)error).status==403))connection.invalidate();}
@@ -159,18 +236,18 @@ public final class WorkerService extends Service {
         store.acknowledged(id,attempt);store.setState("last_job_id",id);store.setState("last_job_status",completion.optString("status"));store.setState("last_error","");return true;
     }
     private void runJob(Api api,Configuration config,JSONObject payload)throws Exception {
-        Job control=new Job(payload);active.set(control);notifyHeartbeat();store.setState("worker_state","running");
+        Job control=new Job(payload);lanes.enter(slotId);active.set(control);notifyHeartbeat();store.setState("worker_state","running");
         try {
             heartbeatJob(api,config,control);
             if(control.leaseLost){store.abandonCurrent(payload.getString("id"));return;}
             Object result;
             try {
-                Operations.Checkpoints callbacks=new Operations.Checkpoints(){
-                    @Override public void checkpoint(String json){store.checkpoint(payload.optString("id"),json);control.progress=json;}
-                    @Override public void progress(String json){control.progress=json;}
-                };
-                control.network=new NetworkOperations(api.networkGateway(payload,control.cancelled::get),control.cancelled::get,callbacks,payload.optJSONObject("network"),store.artifacts(payload.getString("id")),ids->store.artifacts(payload.optString("id"),ids),ProxyConfiguration.load(WorkerService.this));
-                result=Operations.execute(payload,store.checkpoint(payload.getString("id")),control.cancelled::get,callbacks,control.network);
+                java.util.function.BooleanSupplier shouldStop = () -> lanes.cancelledOrAwait(slotId,control.cancelled::get);
+                if (shouldStop.getAsBoolean()) throw new CancellationException();
+                String operation = payload.getString("operation");
+                if (!operation.equals("sha256") && !operation.equals("text.normalize"))
+                    control.network = network(api, payload, control, shouldStop);
+                result=Operations.execute(payload,store.checkpoint(payload.getString("id")),shouldStop,callbacks(payload.getString("id"),control),control.network);
             }catch(CancellationException e){
                 if(closed.get())return;if(control.leaseLost){store.abandonCurrent(payload.getString("id"));return;}
                 saveCompletion(config,payload,"failed",JSONObject.NULL,"cancelled");return;
@@ -184,14 +261,30 @@ public final class WorkerService extends Service {
             catch(StackOverflowError e){if(closed.get())return;saveCompletion(config,payload,"failed",JSONObject.NULL,"script_stack_exhausted");return;}
             catch(OutOfMemoryError e){if(closed.get())return;saveCompletion(config,payload,"failed",JSONObject.NULL,"script_memory_exhausted");return;}
             if(!closed.get())saveCompletion(config,payload,"succeeded",result,null);
-        }finally {if(control.network!=null)control.network.close();active.compareAndSet(control,null);notifyHeartbeat();}
+        }finally {lanes.leave(slotId);if(control.network!=null)control.network.close();active.compareAndSet(control,null);notifyHeartbeat();}
+    }
+    private Operations.Checkpoints callbacks(String id, Job control) {
+        return new Operations.Checkpoints() {
+            @Override public void checkpoint(String json) { store.checkpoint(id,json); control.progress=json; }
+            @Override public void progress(String json) { control.progress=json; }
+        };
+    }
+    private NetworkOperations network(Api api, JSONObject payload, Job control,
+                                      java.util.function.BooleanSupplier stop) throws Exception {
+        String id = payload.getString("id");
+        Operations.Checkpoints callbacks = callbacks(id,control);
+        return new NetworkOperations(api.networkGateway(payload,control.cancelled::get),stop,callbacks,
+                payload.optJSONObject("network"), store.artifacts(id), ids->store.artifacts(id,ids),
+                ProxyConfiguration.load(WorkerService.this));
     }
     private void saveCompletion(Configuration config,JSONObject payload,String status,Object result,String code)throws Exception {
         JSONObject completion=identity(config,payload).put("job_id",payload.getString("id")).put("status",status).put("result",result);
-        Job control=active.get();if(control!=null&&control.network!=null)completion.put("artifact_ids",control.network.artifactIds());
+        Job control=active.get();if(control!=null)completion.put("artifact_ids",control.network==null ? new JSONArray() : control.network.artifactIds());
         if(code!=null)completion.put("error",new JSONObject().put("code",code).put("message",code));
         if(JsonResultStream.utf8Length(completion.toString())>Api.CONTROL_JSON_BYTES) {
-            if(control==null||control.network==null)throw new IllegalStateException("artifact_host_unavailable");
+            if(control==null)throw new IllegalStateException("artifact_host_unavailable");
+            if(control.network==null) control.network=network(api(config),payload,control,
+                    () -> lanes.cancelledOrAwait(slotId,control.cancelled::get));
             completion.put("result",control.network.resultArtifact(JsonResultStream.stringify(result),payload.getString("attempt_id")));
             completion.put("artifact_ids",control.network.artifactIds());
         }
@@ -199,7 +292,7 @@ public final class WorkerService extends Service {
     }
     private void heartbeatLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-        long nextPresence = 0;
+        long nextPresence = 0, policyDue = 0, sentProfile = -1;
         long presenceRetry = 3000;
         long nextLeaseRetry = 0;
         Job previous = null;
@@ -209,7 +302,13 @@ public final class WorkerService extends Service {
             long now = SystemClock.elapsedRealtime();
             boolean renew = job != null && !job.cancelled.get() && !job.leaseLost
                     && now >= Math.max(job.nextHeartbeat, nextLeaseRetry);
-            boolean presence = slotId == 0 && now >= nextPresence;
+            long revision = profileRevision;
+            boolean presence = slotId == 0 && (sentProfile != revision || now >= nextPresence);
+            if (presence) {
+                long deferred = deferPresence(now,lastConfirmedTraffic,policyDue,onBattery(),sentProfile != revision);
+                if (deferred > now) { nextPresence = deferred; presence = false; }
+            }
+            if (presence) sentProfile = revision; // Failures use the same bounded reconnect backoff.
             if (renew || presence) {
                 try {
                     Configuration config = connectedConfiguration();
@@ -220,7 +319,8 @@ public final class WorkerService extends Service {
                     if (presence) {
                         sendPresence(api, config);
                         now = SystemClock.elapsedRealtime();
-                        nextPresence = now + presenceInterval(onBattery(), job != null, now, lastSuccessfulClaim);
+                        nextPresence = now + presenceInterval(onBattery(), job != null, now, lastConfirmedTraffic);
+                        policyDue = now + 1000L * parseLong(store.getState("update_poll_seconds","900"));
                         presenceRetry = 3000;
                     }
                 } catch (Exception error) {
@@ -229,6 +329,7 @@ public final class WorkerService extends Service {
                     now = SystemClock.elapsedRealtime();
                     if (renew) nextLeaseRetry = now + 3000;
                     if (presence) {
+                        policyDue = 0;
                         nextPresence = now + presenceRetry;
                         if (job == null) presenceRetry = Math.min(IDLE_PRESENCE_MS, presenceRetry * 2);
                     }
@@ -240,7 +341,7 @@ public final class WorkerService extends Service {
             // An unused secondary slot sleeps until it owns a job. Checking the identity
             // under the same lock as notification also covers arrival just before wait().
             synchronized (heartbeatWake) {
-                if (closed.get() || active.get() != job) continue;
+                if (closed.get() || active.get() != job || (slotId == 0 && profileRevision != revision)) continue;
                 try {
                     if (due == Long.MAX_VALUE) heartbeatWake.wait();
                     else {
@@ -280,7 +381,8 @@ public final class WorkerService extends Service {
                 JSONObject response=api.post("/v1/jobs/"+path(job.payload.getString("id"))+"/heartbeat",identity(config,job.payload).put("progress",progress));
                 long delay=15000;
                     if(response!=null){if(response.optBoolean("cancel_requested"))job.cancel();String until=response.optString("lease_until","");if(!until.isEmpty()){try{long remaining=Instant.parse(until).toEpochMilli()-System.currentTimeMillis();if(remaining>0)delay=Math.max(1000,Math.min(15000,remaining/3));}catch(Exception ignored){}}}
-                job.nextHeartbeat=SystemClock.elapsedRealtime()+delay;
+                lastConfirmedTraffic=SystemClock.elapsedRealtime();
+                job.nextHeartbeat=lastConfirmedTraffic+delay;
             }catch(Api.Failure e){if(e.status==404 || e.status==409){job.leaseLost=true;job.cancel();store.setState("last_error","lease_lost");return;}throw e;}
         }
     }
@@ -297,5 +399,8 @@ public final class WorkerService extends Service {
     private void signal(){synchronized(wake){wake.notifyAll();}}
     private void pause(long millis)throws InterruptedException {synchronized(wake){wake.wait(millis);}}
     private void pauseQuiet(long millis){try{pause(millis);}catch(InterruptedException e){Thread.currentThread().interrupt();}}
-    @Override public void onDestroy(){closed.set(true);for(Slot slot:slots.values()){Job job=slot.active.get();if(job!=null)job.cancel();}signal();threads.shutdownNow();running=null;super.onDestroy();}
+    @Override public void onDestroy(){closed.set(true);unregisterReceiver(powerEvents);
+        if (Build.VERSION.SDK_INT >= 29 && thermalListener != null)
+            getSystemService(PowerManager.class).removeThermalStatusListener(thermalListener);
+        modeChanged(true);for(Slot slot:slots.values()){Job job=slot.active.get();if(job!=null)job.cancel();}signal();threads.shutdownNow();running=null;super.onDestroy();}
 }

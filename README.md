@@ -341,12 +341,20 @@ The APK targets API36 while retaining minSdk26. This meets the silent self-updat
 
 ### Owner-first parallel admission
 
-Execution slots share one worker identity and keep independent durable SQLite
-state. Battery operation and an interactive foreground remain single-slot.
-An idle charging device may admit two light jobs when measured CPU, memory
-and thermal conditions permit. Heat or memory pressure pauses new admission;
-unknown CPU telemetry stays single-slot. Threads use Android's background
-priority. Live jobs retain their lease/checkpoint/outbox during a budget shrink.
+On battery the device executes one job at a time at background priority. It
+keeps one long poll open for new work. Successful claims and lease renewals
+refresh device presence, so a separate heartbeat is needed only for a policy
+refresh, a mode change or a lapse in traffic. Unused execution lanes sleep until
+the power budget changes. The worker does not acquire a wake lock.
+
+On external power, an idle device can run concurrent jobs within CPU, thermal,
+system-memory and app-heap budgets. If Android hides CPU usage and has no CPU
+headroom estimate, a cool, noninteractive handheld may use two lanes while app
+CPU usage stays low. An interactive screen, power saver or mild thermal pressure
+limits concurrency to one. Moderate heat or low memory stops new admission.
+Unplugging serializes existing work at script and transfer boundaries. An
+in-flight system call can finish. Each slot retains its own durable journal and
+lease, including across service restarts.
 
 <!-- fleet-examples:start -->
 ## Runnable examples and measured results

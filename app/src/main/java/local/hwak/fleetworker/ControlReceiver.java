@@ -19,7 +19,7 @@ public final class ControlReceiver extends BroadcastReceiver {
             } else if("local.hwak.fleetworker.RELOAD".equals(action))WorkerService.start(c,false);
             else if("local.hwak.fleetworker.UPDATE_CHECK".equals(action))WorkerService.start(c,true);
             else if("local.hwak.fleetworker.CANCEL".equals(action))WorkerService.cancelCurrent();
-            org.json.JSONObject status=store.status();Configuration configured=Configuration.load(c);status.put("configured",configured!=null);if(configured!=null)status.put("worker_id",configured.workerId);
+            org.json.JSONObject status=Store.serviceStatus(c);Configuration configured=Configuration.load(c);status.put("configured",configured!=null);if(configured!=null)status.put("worker_id",configured.workerId);
             setResultCode(0);setResultData(status.toString());Bundle b=new Bundle();b.putString("status_json",status.toString());setResultExtras(b);
         } catch(Exception e) {store.setState("last_error","control_rejected");setResultCode(1);setResultData("{\"error\":\"control_rejected\"}");}
     }

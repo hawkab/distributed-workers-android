@@ -1,4 +1,5 @@
 package local.hwak.fleetworker;
+
 import android.app.ActivityManager;
 import android.app.UiModeManager;
 import android.content.Context;
@@ -8,39 +9,104 @@ import android.content.res.Configuration;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.PowerManager;
+import android.os.SystemClock;
+import android.os.health.SystemHealthManager;
 import java.io.BufferedReader;
 import java.io.FileReader;
 import org.json.JSONObject;
 
-/** Owner-first admission: low-priority work, bounded app heap and no assumption of idle CPU. */
 final class Admission {
-    private long priorTotal=-1,priorIdle;
-    private int previous=1;
-    static int slots(int cores,long heapFree,long heapMax,boolean lowMemory,boolean charging,boolean interactive,boolean television,int thermal,Double cpu,int active,int previous){
-        long reserve=heapMax/4,perJob=64L*1024*1024;
-        if(lowMemory||heapFree<=reserve||thermal>=2)return 0;
-        int memory=active+(int)((heapFree-reserve)/perJob);
-        if(memory<=0)return 0;
-        if(cpu==null)return 1;
-        double target=television?.20:charging?.35:.15;
-        int maximum=charging?Math.min(2,Math.max(1,cores/2)):1;
-        if(interactive||thermal>0)maximum=1;
-        int n=active+(int)Math.floor((target-cpu)*cores);
-        if(cpu>target)n=active-(int)Math.ceil((cpu-target)*cores);
-        if(active==0&&cpu<target)n=Math.max(1,n);
-        return Math.max(0,Math.min(Math.min(maximum,memory),Math.min(n,previous+1)));
+    private static final long BYTES_PER_JOB = 64L << 20;
+    private long priorTotal = -1, priorIdle;
+    private long priorTime, priorAppCpu;
+    private boolean procReadable = true, headroomSupported = true;
+    private int previous = 1;
+
+    static int capacity(int cores, long heapFree, long heapMax, long systemFree, boolean lowMemory,
+                        boolean plugged, boolean foreground, boolean tv, int thermal,
+                        Double cpu, Double headroom, double appCores, int active, int previous) {
+        long reserve = heapMax / 4;
+        if (lowMemory || heapFree <= reserve || systemFree <= 0 || thermal >= 2) return 0;
+        long room = Math.min(heapFree - reserve, systemFree);
+        long memory = Math.min((heapMax - reserve) / BYTES_PER_JOB, active + room / BYTES_PER_JOB);
+        if (memory < 1) return 0;
+        int maximum = plugged && !foreground && thermal == 0 ? Math.max(1, cores / 2) : 1;
+        double share = tv ? .20 : plugged ? .35 : .15;
+        if (cpu != null) {
+            maximum = Math.min(maximum, byLoad(cores, active, share, cpu));
+        } else if (headroom != null) {
+            // The performance hint is available capacity, not system-wide CPU utilisation.
+            int affordable = (int)Math.floor(cores * headroom * share);
+            maximum = Math.min(maximum, Math.max(headroom > 0 ? 1 : 0, affordable));
+        } else {
+            // System-wide utilisation is unavailable to many Android apps. Admit a
+            // second low-priority lane only on idle, plugged-in handhelds.
+            maximum = Math.min(maximum, tv || appCores >= share * cores ? 1 : 2);
+        }
+        return Math.max(0, (int)Math.min(memory, Math.min(maximum, previous + 1)));
     }
-    synchronized JSONObject sample(Context c,int active)throws Exception{
-        ActivityManager.MemoryInfo m=new ActivityManager.MemoryInfo();c.getSystemService(ActivityManager.class).getMemoryInfo(m);
-        PowerManager power=c.getSystemService(PowerManager.class);Intent battery=c.registerReceiver(null,new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
-        boolean charging=battery!=null&&(!battery.getBooleanExtra(BatteryManager.EXTRA_PRESENT,true)||battery.getIntExtra(BatteryManager.EXTRA_PLUGGED,0)!=0);
-        UiModeManager ui=c.getSystemService(UiModeManager.class);boolean tv=ui!=null&&ui.getCurrentModeType()==Configuration.UI_MODE_TYPE_TELEVISION;
-        int thermal=Build.VERSION.SDK_INT>=29?power.getCurrentThermalStatus():0;
-        Runtime r=Runtime.getRuntime();long free=Math.max(0,r.maxMemory()-(r.totalMemory()-r.freeMemory()));Double cpu=cpu();
-        int n=slots(r.availableProcessors(),free,r.maxMemory(),m.lowMemory||m.availMem<=m.threshold,charging,power.isInteractive(),tv,thermal,cpu,active,previous);previous=n;
-        return new JSONObject().put("max_concurrent_jobs",n).put("mode",tv?"television":charging?"mobile_charging":"mobile_battery").put("cpu_utilization",cpu==null?JSONObject.NULL:cpu).put("memory_reserve_bytes",r.maxMemory()/4);
+    private static int byLoad(int cores, int active, double share, double cpu) {
+        int n = active + (int)Math.floor((share - cpu) * cores);
+        return active == 0 && cpu < share ? Math.max(1, n) : n;
     }
-    private Double cpu(){
-        try(BufferedReader in=new BufferedReader(new FileReader("/proc/stat"))){String line=in.readLine();if(line==null||!line.startsWith("cpu "))return null;String[] words=line.trim().split("\\s+");long total=0,idle=0;for(int i=1;i<Math.min(words.length,9);i++){long v=Long.parseLong(words[i]);total+=v;if(i==4||i==5)idle+=v;}Double utilization=priorTotal>=0&&total>priorTotal?Math.max(0,Math.min(1,1.0-(double)(idle-priorIdle)/(total-priorTotal))):null;priorTotal=total;priorIdle=idle;return utilization;}catch(Exception e){return null;}
+    JSONObject sample(Context c, int active) throws Exception {
+        ActivityManager.MemoryInfo m = new ActivityManager.MemoryInfo();
+        c.getSystemService(ActivityManager.class).getMemoryInfo(m);
+        PowerManager power = c.getSystemService(PowerManager.class);
+        Intent b = c.registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        boolean plugged = b != null && (!b.getBooleanExtra(BatteryManager.EXTRA_PRESENT, true)
+                || b.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0);
+        UiModeManager ui = c.getSystemService(UiModeManager.class);
+        boolean tv = ui != null && ui.getCurrentModeType() == Configuration.UI_MODE_TYPE_TELEVISION;
+        int thermal = Build.VERSION.SDK_INT >= 29 ? power.getCurrentThermalStatus() : 0;
+        Runtime r = Runtime.getRuntime();
+        long free = r.maxMemory() - (r.totalMemory() - r.freeMemory());
+        Double cpu = cpu();
+        boolean foreground = power.isInteractive() || power.isPowerSaveMode();
+        Double headroom = plugged && !foreground && thermal == 0 && cpu == null ? headroom(c) : null;
+        long now = SystemClock.elapsedRealtime(), used = android.os.Process.getElapsedCpuTime();
+        double appCores = priorTime > 0 && now > priorTime ? (double)(used - priorAppCpu)/(now - priorTime) : 0;
+        priorTime = now;
+        priorAppCpu = used;
+        previous = capacity(r.availableProcessors(), free, r.maxMemory(), m.availMem - m.threshold,
+                m.lowMemory, plugged, foreground, tv, thermal, cpu, headroom, appCores, active, previous);
+        return new JSONObject().put("max_concurrent_jobs", previous)
+                .put("mode", tv ? "television" : plugged ? "mobile_charging" : "mobile_battery")
+                .put("cpu_utilization", cpu == null ? JSONObject.NULL : cpu)
+                .put("memory_reserve_bytes", r.maxMemory()/4);
+    }
+    private Double headroom(Context c) {
+        if (Build.VERSION.SDK_INT < 36 || !headroomSupported) return null;
+        try {
+            SystemHealthManager health = c.getSystemService(SystemHealthManager.class);
+            if (health == null) { headroomSupported = false; return null; }
+            float value = health.getCpuHeadroom(null);
+            return value >= 0 && value <= 100 ? value / 100.0 : null;
+        } catch (UnsupportedOperationException | SecurityException unsupported) {
+            headroomSupported = false;
+        } catch (IllegalStateException temporarilyUnavailable) { }
+        return null;
+    }
+    private Double cpu() {
+        if (!procReadable) return null;
+        try (BufferedReader in = new BufferedReader(new FileReader("/proc/stat"))) {
+            String line = in.readLine();
+            if (line == null || !line.startsWith("cpu ")) return null;
+            String[] words = line.trim().split("\\s+");
+            long total = 0, idle = 0;
+            for (int i = 1; i < Math.min(words.length, 9); i++) {
+                long v = Long.parseLong(words[i]);
+                total += v;
+                if (i == 4 || i == 5) idle += v;
+            }
+            Double load = priorTotal >= 0 && total > priorTotal
+                    ? Math.max(0, Math.min(1, 1.0 - (double)(idle-priorIdle)/(total-priorTotal))) : null;
+            priorTotal = total;
+            priorIdle = idle;
+            return load;
+        } catch (java.io.FileNotFoundException | SecurityException unavailable) {
+            procReadable = false;
+        } catch (java.io.IOException | NumberFormatException unavailable) { }
+        return null;
     }
 }
