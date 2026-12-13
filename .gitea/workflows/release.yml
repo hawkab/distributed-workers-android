@@ -50,6 +50,8 @@ jobs:
         working-directory: source
         run: python3 "$DRIVER" build
       - uses: ./.ci-actions/upload-artifact
+        env:
+          ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
           name: fleet-worker-${{ github.run_id }}
           path: source/dist/qualified/
@@ -73,6 +75,8 @@ jobs:
             echo "DRIVER=/opt/fleet/qualify.py" >> "$GITHUB_ENV"
           fi
       - uses: ./.ci-actions/download-artifact
+        env:
+          ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
           name: fleet-worker-${{ github.run_id }}
           path: source/dist/qualified
@@ -100,6 +104,8 @@ jobs:
             echo "DRIVER=/opt/fleet/qualify.py" >> "$GITHUB_ENV"
           fi
       - uses: ./.ci-actions/download-artifact
+        env:
+          ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
           name: fleet-worker-${{ github.run_id }}
           path: source/dist/qualified
