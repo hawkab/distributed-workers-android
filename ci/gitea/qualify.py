@@ -104,8 +104,61 @@ def smoke():
     return meta
 
 
+class StagedMirror(ci.Forge):
+    """Gitea returns drafts to the writer via GET /releases/tags/{tag}."""
+
+    def __init__(self, remote, record):
+        super().__init__("gitea", remote.repository, remote.http)
+        self.tag = record["tag"]
+        self.commit = record["commit"]
+        self.marker = f'fleet-release:{record["component"]}:{self.tag}:{self.commit}'
+        self.release_id = None
+
+    def checked(self, release):
+        require(release.get("tag_name") == self.tag and release.get("target_commitish") == self.commit
+                and release.get("body") == self.marker and release.get("prerelease") is False
+                and isinstance(release.get("draft"), bool), "Unexpected Gitea release identity")
+        if self.release_id is None:
+            self.release_id = release["id"]
+        require(release["id"] == self.release_id, "Gitea release changed during publication")
+        return release
+
+    def release(self, tag):
+        release = super().release(tag)
+        if release is None:
+            if self.release_id is not None:
+                raise ci.Temporary("release_not_indexed_yet")
+            return None
+        return self.checked(release)
+
+    def create(self, record):
+        draft = self.http.json("POST", self.path + "/releases", {
+            "tag_name": self.tag, "target_commitish": self.commit, "name": self.tag,
+            "body": self.marker, "draft": True, "prerelease": False,
+        })
+        require(draft.get("draft") is True, "Gitea did not create a draft")
+        return self.checked(draft)
+
+    def publish(self, directory, record):
+        # The shared uploader reconciles interrupted uploads and reads back
+        # every asset to verify its digest before we make the release visible.
+        result = ci.publish(self, directory, record)
+        release = self.release(self.tag)
+        expected = [file["name"] for file in record["files"]] + ["SHA256SUMS", "release-record.json"]
+        require(sorted(a["name"] for a in self.assets(release)) == sorted(expected),
+                "Unexpected Gitea release assets")
+        if release["draft"]:
+            self.http.json("PATCH", self.path + "/releases/" + str(self.release_id), {"draft": False})
+            if self.release(self.tag)["draft"]:
+                raise ci.Temporary("release_publication_pending")
+        return result
+
+
 def deploy():
-    require(os.getenv("FLEET_RELEASE_TAG") and os.getenv("EVENT") in ("push", "workflow_dispatch"),
+    tag = os.getenv("FLEET_RELEASE_TAG")
+    event, ref = os.getenv("EVENT"), os.getenv("REF")
+    require(tag and ((event == "push" and ref == "refs/tags/" + tag)
+                     or (event == "workflow_dispatch" and ref == "refs/heads/main")),
             "A release needs a signed version tag")
     meta = smoke()
     tag, commit = meta["tag"], meta["commit"]
@@ -120,7 +173,7 @@ def deploy():
         record = ci.fetch_canonical(canonical, ROOT, directory, config, tag, commit)
         require(contents(UNSIGNED) == contents(directory / ci.ANDROID_APK),
                 "Canonical signed APK differs from the Gitea build")
-        return ci.publish(mirror, directory, record)
+        return StagedMirror(mirror, record).publish(directory, record)
 
     print(json.dumps(ci.retry(transfer, directory / "release-state.json"), sort_keys=True))
 

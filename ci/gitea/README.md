@@ -1,10 +1,15 @@
 # Android Gitea runner
 
-Register a dedicated repository runner with the label
-`fleet-android-ci:docker://fleet-android-ci:1`. Its jobs use disposable Docker
+Register two repository runners with separate working directories,
+registration credentials and bridge networks. Use the same image for both.
+Label the build and smoke runner `fleet-android-ci:docker://fleet-android-ci:1`.
+Label the publication runner `fleet-android-release:docker://fleet-android-ci:1`.
+Each has one job slot, so a delayed canonical package leaves the build queue
+available. Jobs use disposable Docker
 volumes, no host mounts, no Docker socket and no signing credentials. Select
 a dedicated bridge network that can reach the public Gitea and GitFlic sites.
-Use Gitea runner 5.2.0 with these settings and run it as a persistent service.
+Use Gitea runner 5.2.0 with these settings and run it as persistent services. The example is for the build runner. For publication
+change the label to the second one above and the network to `fleet-android-release`.
 
 ```yaml
 runner:
@@ -58,6 +63,7 @@ credentials needed by the runner daemon are its repository registration.
 If the signing pipeline is delayed, the deploy step waits with backoff.
 Recover the original GitFlic job for that same commit or cancel the waiting
 run and dispatch the same tag on main once the signed bundle is ready.
-If another mirror has already published, matching assets are checked in
-place. A changed artifact under an existing version is rejected. Investigate
+Gitea keeps a new release in draft until every attachment has been read
+back and verified. Resume the same tag to complete an interrupted draft.
+Matching published assets are checked in place. A changed artifact under an existing version is rejected. Investigate
 and use a new version for a different payload.

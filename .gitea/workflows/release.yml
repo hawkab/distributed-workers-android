@@ -31,6 +31,8 @@ env:
 jobs:
   build:
     name: Build
+    outputs:
+      package_name: ${{ steps.candidate.outputs.name }}
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: fleet-android-ci
     steps:
@@ -49,19 +51,24 @@ jobs:
       - name: Build public APK, run Android tests and Lint
         working-directory: source
         run: python3 "$DRIVER" build
+      - name: Name this build attempt
+        id: candidate
+        run: |
+          echo "name=fleet-worker-${{ github.run_id }}-$(cat /proc/sys/kernel/random/uuid)" >> "$GITHUB_OUTPUT"
       - uses: ./.ci-actions/upload-artifact
         env:
           ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
-          name: fleet-worker-${{ github.run_id }}
+          name: ${{ steps.candidate.outputs.name }}
           path: source/dist/qualified/
           compression-level: 0
           if-no-files-found: error
-          overwrite: true
           retention-days: 7
 
   smoke:
     name: Smoke tests
+    outputs:
+      checked_sha256: ${{ steps.checked.outputs.sha256 }}
     needs: build
     runs-on: fleet-android-ci
     steps:
@@ -78,21 +85,26 @@ jobs:
         env:
           ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
-          name: fleet-worker-${{ github.run_id }}
+          name: ${{ needs.build.outputs.package_name }}
           path: source/dist/qualified
       - name: Inspect public assets, headless service and update compatibility
         working-directory: source
-        run: python3 "$DRIVER" smoke
+        id: checked
+        run: |
+          set -euo pipefail
+          python3 "$DRIVER" smoke
+          digest=$(sha256sum dist/qualified/worker-unsigned.apk)
+          echo "sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
 
   deploy:
     name: Deploy verified release
-    needs: smoke
+    needs: [build, smoke]
     if: >-
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.tag != '')
     permissions:
       contents: write
-    runs-on: fleet-android-ci
+    runs-on: fleet-android-release
     steps:
       - name: Fetch exact revision and verify any release tag
         run: |
@@ -107,8 +119,16 @@ jobs:
         env:
           ACTIONS_RESULTS_URL: ${{ github.server_url }}
         with:
-          name: fleet-worker-${{ github.run_id }}
+          name: ${{ needs.build.outputs.package_name }}
           path: source/dist/qualified
+      - name: Require the exact APK from smoke tests
+        working-directory: source
+        env:
+          CHECKED_SHA256: ${{ needs.smoke.outputs.checked_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$CHECKED_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$CHECKED_SHA256" dist/qualified/worker-unsigned.apk | sha256sum --check
       - name: Verify the canonical signed package and publish identical bytes
         working-directory: source
         env:

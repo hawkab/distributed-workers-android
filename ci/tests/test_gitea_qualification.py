@@ -3,7 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "gitea"))
@@ -61,8 +61,87 @@ class QualificationTests(unittest.TestCase):
                     qualify.smoke()
 
     def test_pr_or_untagged_run_never_contacts_publisher(self):
-        for event, tag in (("pull_request", "v1.0.0"), ("push", ""), ("workflow_dispatch", "")):
-            with patch.dict(os.environ, EVENT=event, FLEET_RELEASE_TAG=tag), patch.object(qualify.ci, "forge") as forge:
+        for event, tag in (("pull_request", "v1.0.0"), ("push", ""), ("workflow_dispatch", ""),
+                           ("push", "v1.0.0"), ("workflow_dispatch", "v1.0.0")):
+            with patch.dict(os.environ, EVENT=event, FLEET_RELEASE_TAG=tag, REF="refs/heads/topic"), patch.object(qualify.ci, "forge") as forge:
                 with self.assertRaises(qualify.ci.Failure):
                     qualify.deploy()
                 forge.assert_not_called()
+
+
+class StagedReleaseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        (self.directory / "worker.apk").write_bytes(b"test")
+        self.record = qualify.ci.finish_record(self.directory, "worker-android", "v1.0.0", "a" * 40)
+        self.http = Mock()
+        self.http.json.side_effect = self.api
+        self.forge = qualify.ci.Forge("gitea", "org/worker", self.http)
+        self.release = None
+        self.assets = {}
+        self.writes = []
+
+    def api(self, method, path, value=None, **kwargs):
+        if method == "POST":
+            self.assertTrue(value["draft"])
+            self.assertIsNone(self.release)
+            self.release = dict(value, id=1)
+            self.writes.append("draft")
+        elif method == "PATCH":
+            self.assertTrue(path.endswith("/releases/1"))
+            self.assertEqual(value, {"draft": False})
+            self.release.update(value)
+            self.writes.append("published")
+        else:
+            self.assertEqual(method, "GET")
+            self.assertTrue(path.endswith("/releases/tags/v1.0.0"))
+        return self.release
+
+    def publish(self, interrupt=False):
+        mirror = qualify.StagedMirror(self.forge, self.record)
+
+        def upload(release, path):
+            self.assertTrue(release["draft"])
+            self.assets[path.name] = path.read_bytes()
+            self.writes.append(path.name)
+            if interrupt:
+                raise qualify.ci.Temporary("upload response lost")
+
+        mirror.upload = upload
+        mirror.assets = lambda release: [{"name": name} for name in self.assets]
+        mirror.download = lambda release, asset: self.assets[asset["name"]]
+        return mirror.publish(self.directory, self.record)
+
+    def interrupted(self):
+        with self.assertRaisesRegex(qualify.ci.Temporary, "response lost"):
+            self.publish(interrupt=True)
+        self.assertTrue(self.release["draft"])
+        self.assertEqual(self.writes, ["draft", "worker.apk"])
+
+    def test_interrupted_upload_resumes_before_publication_and_replay_is_read_only(self):
+        self.interrupted()
+        self.assertTrue(self.publish()["published"])
+        self.assertTrue(self.publish()["published"])
+        self.assertEqual(self.writes, ["draft", "worker.apk", "SHA256SUMS", "release-record.json", "published"])
+
+    def test_conflicting_draft_is_never_promoted(self):
+        self.interrupted()
+        self.release["target_commitish"] = "b" * 40
+        with self.assertRaisesRegex(qualify.ci.Failure, "identity"):
+            self.publish()
+        self.assertTrue(self.release["draft"])
+        self.assertEqual(self.writes, ["draft", "worker.apk"])
+
+    def test_unknown_or_corrupted_assets_block_promotion(self):
+        self.interrupted()
+        self.assets["unverified"] = b"unexpected"
+        with self.assertRaisesRegex(qualify.ci.Failure, "Unexpected Gitea release assets"):
+            self.publish()
+        self.assertTrue(self.release["draft"])
+        del self.assets["unverified"]
+        self.assets["worker.apk"] = b"changed"
+        with self.assertRaisesRegex(qualify.ci.Failure, "checksum_conflict"):
+            self.publish()
+        self.assertTrue(self.release["draft"])

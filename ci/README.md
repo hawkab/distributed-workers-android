@@ -69,20 +69,23 @@ consume.
 1. **Build** checks out the public source anonymously and runs the publisher
    tests, offline Gradle build, release unit tests, Android Lint and public APK
    check. The unsigned candidate, its digest, source identity and test counts
-   remain available as one Gitea Actions artifact for seven days.
-2. **Smoke tests** loads the same run's artifact into a fresh container.
+   remain available as a uniquely named artifact per build attempt for seven
+   days. Downstream jobs use the name emitted by that attempt.
+2. **Smoke tests** loads that artifact into a fresh container and records its SHA-256.
    It verifies package identity, SDK levels, the release verification key,
    safe public configuration, ABI independence, absence of launcher activities,
    permissions on both control entry points and restart after updates.
 3. **Deploy verified release** runs only for a version tag or an explicit
-   retry from main. The runner verifies the tag using the operator's public
+   retry from main. The dedicated release runner checks the candidate APK
+   against the smoke test digest and verifies the tag using the operator's public
    OpenPGP key. The job compares the signed canonical APK against the checked
    unsigned APK entry by entry, excluding only the JAR signing records and
    AGP's checkout metadata. It verifies the APK certificate and signed RSA
-   manifest before publishing identical bytes. Only this job's final step
+   manifest before uploading identical bytes to a draft. The draft is made
+   public after verifying the complete set of attachments. Only this job's final step
    uses the Gitea write token. No installer is run over ADB.
 
-See [runner setup](gitea/README.md). The repository runner has no access to
+See [runner setup](gitea/README.md). Neither repository runner has access to
 the signing directory. Fork contributions must be reviewed and moved onto a
 repository branch for execution.
 
