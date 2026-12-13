@@ -34,13 +34,18 @@ Editable sources: [runtime SVG](docs/architecture.svg), [runtime DOT](docs/archi
 
 ## Build
 
-Use a **full** JDK 21 (the system JRE alone lacks javac), Android SDK 36 and the
-included Gradle wrapper:
+Use a full JDK 21, Android SDK 36 and the included Gradle wrapper.
+Update both the name and the increasing code in [ci/version.json](ci/version.json)
+for a new version. The local build and all three CI providers share this file.
 
+```sh
+python3 -m unittest discover -s ci/tests -v
+JAVA_HOME=/path/to/jdk21 ./gradlew :app:assembleRelease :app:testReleaseUnitTest :app:lintRelease :app:verifyPublicApk
 ```
-JAVA_HOME=/path/to/jdk21 ./gradlew :app:assembleRelease :app:testReleaseUnitTest :app:lintRelease \
-  -PworkerVersionCode=17 -PworkerVersionName=0.8.1
-```
+
+Gitea builds and checks same-repository pull requests and pushes to `main`.
+Publication requires a signed version tag. See [CI and delivery](ci/README.md)
+for release, verification and recovery instructions.
 
 Builds require no production configuration or secrets. `preparePublicAssets`
 creates the packaged assets from the tracked safe template and the public RSA
