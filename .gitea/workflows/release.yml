@@ -1,55 +1,111 @@
-name: Component release
+name: Fleet Worker Android
 on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
   push:
+    branches: [main]
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing version tag to publish or resume
-        required: true
+        description: Existing signed version tag to publish or resume (empty for checks only)
+        required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: worker-android-${{ github.event.pull_request.number || inputs.tag || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GITEA_WEB_URL: ${{ github.server_url }}
+  GITEA_REPOSITORY: ${{ github.repository }}
+  REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+  EVENT: ${{ github.event_name }}
+  REF: ${{ github.ref }}
+  FLEET_RELEASE_TAG: ${{ inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || '' }}
 
 jobs:
-  release:
-    runs-on: fleet-ci
-    env:
-      FLEET_RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
-      GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
-      GITEA_API_URL: ${{ github.api_url }}
-      GITEA_REPOSITORY: ${{ github.repository }}
+  build:
+    name: Build
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: fleet-android-ci
     steps:
-      - name: Check out the exact public version tag
-        env:
-          GITEA_WEB_URL: ${{ github.server_url }}
+      - name: Fetch exact revision and verify any release tag
         run: |
-          set -eu
-          python3 -B - <<'PY_CHECKOUT'
-          import os, re, subprocess, urllib.parse
-          base = os.environ["GITEA_WEB_URL"].rstrip("/")
-          repo = os.environ["GITEA_REPOSITORY"]
-          tag = os.environ["FLEET_RELEASE_TAG"]
-          parsed = urllib.parse.urlsplit(base)
-          if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
-              raise SystemExit("Invalid public Gitea URL")
-          if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*", repo):
-              raise SystemExit("Invalid repository name")
-          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?", tag):
-              raise SystemExit("An existing version tag is required")
-          # Preserve the complete server path, including a /git installation.
-          remote = base + "/" + repo + ".git"
-          def git(*args):
-              subprocess.run(["git", *args], check=True)
-          git("init", "-q")
-          present = subprocess.run(["git", "remote", "get-url", "origin"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-          git("remote", "set-url" if present else "add", "origin", remote)
-          git("-c", "credential.helper=", "fetch", "--quiet", "--no-recurse-submodules", "--no-tags", "origin", "refs/tags/" + tag + ":refs/tags/" + tag)
-          git("checkout", "--quiet", "--detach", tag)
-          PY_CHECKOUT
-
-      - name: Publisher regression tests
+          python3 /opt/fleet/checkout.py
+          cp -r /opt/fleet/actions .ci-actions
+          if test -f source/ci/gitea/qualify.py; then
+            echo "DRIVER=ci/gitea/qualify.py" >> "$GITHUB_ENV"
+          else
+            echo "DRIVER=/opt/fleet/qualify.py" >> "$GITHUB_ENV"
+          fi
+      - name: Test release machinery
+        working-directory: source
         run: python3 -m unittest discover -s ci/tests -v
-      - name: Verify canonical artifacts and publish this mirror
-        run: python3 ci/fleetci.py release --provider gitea
+      - name: Build public APK, run Android tests and Lint
+        working-directory: source
+        run: python3 "$DRIVER" build
+      - uses: ./.ci-actions/upload-artifact
+        with:
+          name: fleet-worker-${{ github.run_id }}
+          path: source/dist/qualified/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  smoke:
+    name: Smoke tests
+    needs: build
+    runs-on: fleet-android-ci
+    steps:
+      - name: Fetch exact revision and verify any release tag
+        run: |
+          python3 /opt/fleet/checkout.py
+          cp -r /opt/fleet/actions .ci-actions
+          if test -f source/ci/gitea/qualify.py; then
+            echo "DRIVER=ci/gitea/qualify.py" >> "$GITHUB_ENV"
+          else
+            echo "DRIVER=/opt/fleet/qualify.py" >> "$GITHUB_ENV"
+          fi
+      - uses: ./.ci-actions/download-artifact
+        with:
+          name: fleet-worker-${{ github.run_id }}
+          path: source/dist/qualified
+      - name: Inspect public assets, headless service and update compatibility
+        working-directory: source
+        run: python3 "$DRIVER" smoke
+
+  deploy:
+    name: Deploy verified release
+    needs: smoke
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.tag != '')
+    permissions:
+      contents: write
+    runs-on: fleet-android-ci
+    steps:
+      - name: Fetch exact revision and verify any release tag
+        run: |
+          python3 /opt/fleet/checkout.py
+          cp -r /opt/fleet/actions .ci-actions
+          if test -f source/ci/gitea/qualify.py; then
+            echo "DRIVER=ci/gitea/qualify.py" >> "$GITHUB_ENV"
+          else
+            echo "DRIVER=/opt/fleet/qualify.py" >> "$GITHUB_ENV"
+          fi
+      - uses: ./.ci-actions/download-artifact
+        with:
+          name: fleet-worker-${{ github.run_id }}
+          path: source/dist/qualified
+      - name: Verify the canonical signed package and publish identical bytes
+        working-directory: source
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+          GITEA_API_URL: ${{ github.api_url }}
+        run: python3 "$DRIVER" deploy

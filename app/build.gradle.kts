@@ -1,6 +1,12 @@
+import groovy.json.JsonSlurper
 import java.util.zip.ZipFile
 
 plugins { id("com.android.application") }
+
+// All three forges and local builds take their defaults from the release record.
+val workerVersion = JsonSlurper().parseText(
+    providers.fileContents(rootProject.layout.projectDirectory.file("ci/version.json")).asText.get()
+) as Map<*, *>
 
 // Public builds consume only the tracked safe template. Private provisioning
 // files and environment variables are deliberately not build inputs.
@@ -34,8 +40,8 @@ android {
         applicationId = "local.hwak.fleetworker"
         minSdk = 26
         targetSdk = 36
-        versionCode = providers.gradleProperty("workerVersionCode").orElse("24").get().toInt()
-        versionName = providers.gradleProperty("workerVersionName").orElse("0.9.1").get()
+        versionCode = providers.gradleProperty("workerVersionCode").orElse((workerVersion["code"] as Int).toString()).get().toInt()
+        versionName = providers.gradleProperty("workerVersionName").orElse(workerVersion["name"] as String).get()
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
