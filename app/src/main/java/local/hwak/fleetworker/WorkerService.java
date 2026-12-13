@@ -62,6 +62,20 @@ public final class WorkerService extends Service {
     private static final long IDLE_PRESENCE_MS = 60_000;
     private final ExecutorService threads=Executors.newCachedThreadPool();
     private Store store;
+    private final android.net.ConnectivityManager.NetworkCallback networks = new android.net.ConnectivityManager.NetworkCallback() {
+        @Override public void onCapabilitiesChanged(android.net.Network network, android.net.NetworkCapabilities caps) {
+            if(caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    && network.equals(getSystemService(android.net.ConnectivityManager.class).getActiveNetwork()))
+                RouteSync.networkAvailable(getApplicationContext());
+        }
+    };
+    static void routesReady(){
+        WorkerService service=running;
+        if(service==null)return;
+        synchronized(service.modeEvents){service.profileRevision++;}
+        Slot primary=service.slots.get(0);
+        if(primary!=null)primary.notifyHeartbeat();
+    }
     
     final class Job {
         final JSONObject payload;final AtomicBoolean cancelled=new AtomicBoolean();volatile boolean leaseLost;volatile String progress="{}";volatile long nextHeartbeat;volatile NetworkOperations network;
@@ -81,6 +95,7 @@ public final class WorkerService extends Service {
         store = Store.get(this);
         notification();
         running = this;
+        getSystemService(android.net.ConnectivityManager.class).registerDefaultNetworkCallback(networks);
         android.app.UiModeManager ui = getSystemService(android.app.UiModeManager.class);
         if (ui != null && ui.getCurrentModeType() == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION) {
             playback = new TvPlaybackMonitor(this, this::modeChanged);
@@ -424,7 +439,9 @@ public final class WorkerService extends Service {
                 break;
             }
         }
+        body.put("route_sync",RouteSync.receipt(WorkerService.this,config));
         JSONObject policy = api.post("/v1/workers/heartbeat", body);
+        RouteSync.receive(getApplicationContext(),config,policy);
         if (policy != null && policy.optLong("update_poll_seconds") > 0)
             store.setState("update_poll_seconds", Long.toString(policy.getLong("update_poll_seconds")));
         store.setState("last_heartbeat_at", Long.toString(System.currentTimeMillis()));
@@ -457,6 +474,7 @@ public final class WorkerService extends Service {
     private void pause(long millis)throws InterruptedException {synchronized(wake){wake.wait(millis);}}
     private void pauseQuiet(long millis){try{pause(millis);}catch(InterruptedException e){Thread.currentThread().interrupt();}}
     @Override public void onDestroy(){closed.set(true);unregisterReceiver(powerEvents);
+        getSystemService(android.net.ConnectivityManager.class).unregisterNetworkCallback(networks);
         if (playback != null) playback.close();
         if (Build.VERSION.SDK_INT >= 29 && thermalListener != null)
             getSystemService(PowerManager.class).removeThermalStatusListener(thermalListener);

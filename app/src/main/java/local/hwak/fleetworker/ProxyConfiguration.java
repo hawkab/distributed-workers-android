@@ -20,7 +20,14 @@ import org.json.JSONObject;
 final class ProxyConfiguration {
     private static final AtomicBoolean refreshing=new AtomicBoolean();
     private static volatile long nextRefresh;
+    static JSONArray previous(Context c) {
+        try {
+            String encoded=c.getSharedPreferences("task_proxy",Context.MODE_PRIVATE).getString("configuration","");
+            return readObject(new JSONObject(encoded).getString("cache_file")).optJSONArray("verified");
+        } catch(Exception empty){return null;}
+    }
     static TaskProxies load(Context c)throws Exception {
+        TaskProxies active=RouteSync.active(c);if(active!=null)return active;
         android.content.SharedPreferences p=c.getSharedPreferences("task_proxy",Context.MODE_PRIVATE);
         String encoded=p.getString("configuration","");if(encoded.isEmpty())return TaskProxies.direct();
         JSONObject config=new JSONObject(encoded),cache,health;

@@ -418,3 +418,19 @@ Measured 26–27 November 2026 (UTC+03), using SDK 0.8.4 and Android 0.8.0.
 
 Times distinguish queue wait from execution **including task work and result delivery**. They are live-system observations under existing load, not pure CPU timings. Complete cohorts use five trials each; see the [full measurements and method](https://github.com/hawkab/distributed-workers-protocol/blob/main/docs/EXAMPLES.md).
 <!-- fleet-examples:end -->
+
+## Signed route updates
+
+The worker advertises an optional `route_sync` receipt in its existing authenticated
+heartbeat. The gateway returns the signed candidate list only when the device
+revision differs. The client checks the pinned ECDSA public key, worker identity,
+SHA-256 revision, increasing issue time and expiry before saving the policy.
+The signed bytes are the UTF-8 string `fleet-routes-v1\n` followed by the
+exact payload. The deployment signing key stays on the publisher.
+
+Candidates must pass an HTTPS check on the current network. Checks use the
+signed target list and any additional probe trust roots only for that check.
+The device stores results separately per boot and network handle. Previously
+successful routes are tried first. An expired or missing network cache fails
+closed for required proxy tasks. Normal operation needs no shell, debugging
+connection or listener on the device.
